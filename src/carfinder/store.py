@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 from . import geo
@@ -16,13 +17,46 @@ from . import geo
 _VERDICT_RANK = {"ranked": 0, "needs_review": 1, "excluded": 2}
 
 
-# The link to offer for a car: the most recently seen listing that has a real
-# URL. LIKE 'http%' also filters junk fragment "urls" stored before the
-# ingest-side fix (Auto.dev sends e.g. '#-497629...' for some rows). Correlated
-# on v.vin, so callers must alias vehicles as v.
+# The link to offer for a car: one that isn't known dead and opens the car
+# itself (autolist.com links are search pages), then the most recently seen.
+# LIKE 'http%' also filters junk fragment "urls" stored before the ingest-side
+# fix (Auto.dev sends e.g. '#-497629...' for some rows). Correlated on v.vin,
+# so callers must alias vehicles as v.
 _BEST_URL_SQL = """(SELECT l.url FROM listings l
+        LEFT JOIN link_checks k ON k.vin = l.vin AND k.url = l.url
         WHERE l.vin = v.vin AND l.url LIKE 'http%'
-        ORDER BY l.last_seen DESC LIMIT 1)"""
+        ORDER BY COALESCE(k.status, '') = 'gone', l.url LIKE '%#vin=%', l.last_seen DESC
+        LIMIT 1)"""
+
+# Every listing page this car has is confirmed dead (linkcheck.py). A search
+# link can't vouch for the car, so it doesn't count as a surviving page.
+_LINK_GONE_SQL = """(EXISTS (SELECT 1 FROM listings l
+            JOIN link_checks k ON k.vin = l.vin AND k.url = l.url
+            WHERE l.vin = v.vin AND k.status = 'gone')
+        AND NOT EXISTS (SELECT 1 FROM listings l
+            LEFT JOIN link_checks k ON k.vin = l.vin AND k.url = l.url
+            WHERE l.vin = v.vin AND l.url LIKE 'http%' AND l.url NOT LIKE '%#vin=%'
+              AND COALESCE(k.status, '') != 'gone'))"""
+
+# No longer for sale as far as we can tell: the feeds dropped it, or its page did.
+_OFF_MARKET_SQL = f"(v.status = 'presumed_sold' OR {_LINK_GONE_SQL})"
+
+# Last time anything vouched for the car: a feed listed it, or its page was up.
+_CONFIRMED_SQL = """MAX(v.last_seen, COALESCE((SELECT MAX(k.checked_at) FROM link_checks k
+        WHERE k.vin = v.vin AND k.status = 'live'), ''))"""
+
+# Unconfirmed for longer than this, a car is flagged stale. Full passes are
+# weekly, so this means two were missed.
+STALE_DAYS = 14
+
+
+def days_since(iso: str | None, now: datetime | None = None) -> int | None:
+    if not iso:
+        return None
+    then = datetime.fromisoformat(iso)
+    if then.tzinfo is None:
+        then = then.replace(tzinfo=UTC)
+    return max(0, ((now or datetime.now(UTC)) - then).days)
 
 
 @dataclass
@@ -55,6 +89,16 @@ class MatchRow:
     edition_provenance: str | None = None  # verified | claimed
     edition_bonus: float = 0.0
     listing_url: str | None = None  # best http(s) link across sources
+    link_gone: bool = False  # every listing page is confirmed dead
+    confirmed_days: int | None = None  # since a feed or its page vouched for it
+
+    @property
+    def off_market(self) -> bool:
+        return self.link_gone or self.status == "presumed_sold"
+
+    @property
+    def stale(self) -> bool:
+        return self.confirmed_days is not None and self.confirmed_days > STALE_DAYS
 
     @property
     def location(self) -> str | None:
@@ -85,11 +129,14 @@ def ranked_matches(
     since: str | None = None,
     include_dismissed: bool = False,
     home_zip: str | None = None,
+    include_off_market: bool = True,
 ) -> list[MatchRow]:
     """Ranked matches for a model. Excluded and manually-dismissed cars are
-    hidden unless requested. Rows with first_seen > `since` are flagged is_new
-    (for 'new since visit'). With `home_zip`, distance_mi is computed from it
-    to each car's listing zip (centroid-to-centroid, offline)."""
+    hidden unless requested. With include_off_market=False so are cars that
+    look sold — except favorites, which should be seen to go, not vanish.
+    Rows with first_seen > `since` are flagged is_new (for 'new since visit').
+    With `home_zip`, distance_mi is computed from it to each car's listing zip
+    (centroid-to-centroid, offline)."""
     # Filter in SQL, not Python: the default view shows a few dozen cars out of
     # thousands of rows, and fetching the excluded bulk just to drop it was the
     # slowest part of every board render.
@@ -99,7 +146,8 @@ def ranked_matches(
                v.status, s.status AS sticker_status, v.first_seen, v.dismissed_at,
                v.favorited_at, v.city, v.state, v.zip, m.color_family, m.paint_name,
                m.edition, m.edition_provenance, m.edition_bonus,
-               {_BEST_URL_SQL} AS listing_url
+               {_BEST_URL_SQL} AS listing_url, {_LINK_GONE_SQL} AS link_gone,
+               {_CONFIRMED_SQL} AS confirmed_at
         FROM match_results m
         JOIN vehicles v ON v.vin = m.vin
         LEFT JOIN stickers s ON s.vin = v.vin
@@ -109,6 +157,8 @@ def ranked_matches(
         sql += " AND m.verdict != 'excluded'"
     if not include_dismissed:
         sql += " AND v.dismissed_at IS NULL"
+    if not include_off_market:
+        sql += f" AND (v.favorited_at IS NOT NULL OR NOT {_OFF_MARKET_SQL})"
     rows = conn.execute(sql, (model_key,)).fetchall()
 
     matches = [
@@ -141,6 +191,8 @@ def ranked_matches(
             edition_provenance=r["edition_provenance"],
             edition_bonus=r["edition_bonus"],
             listing_url=r["listing_url"],
+            link_gone=bool(r["link_gone"]),
+            confirmed_days=days_since(r["confirmed_at"]),
         )
         for r in rows
     ]
@@ -170,6 +222,8 @@ class VehicleDetail:
     price_history: list[dict[str, Any]] = field(default_factory=list)
     listing_url: str | None = None
     distance_mi: int | None = None  # from the configured home zip
+    link_check: dict[str, Any] | None = None  # verdict on listing_url
+    confirmed_days: int | None = None
 
 
 def vehicle_detail(
@@ -197,8 +251,12 @@ def vehicle_detail(
         ).fetchall()
     ]
     listing = conn.execute(
-        f"SELECT {_BEST_URL_SQL} AS url FROM vehicles v WHERE v.vin = ?",  # noqa: S608
+        f"""SELECT {_BEST_URL_SQL} AS url, {_CONFIRMED_SQL} AS confirmed_at
+            FROM vehicles v WHERE v.vin = ?""",  # noqa: S608
         (vin,),
+    ).fetchone()
+    check = conn.execute(
+        "SELECT * FROM link_checks WHERE vin = ? AND url = ?", (vin, listing["url"])
     ).fetchone()
     return VehicleDetail(
         vin=vin,
@@ -208,7 +266,9 @@ def vehicle_detail(
         sticker=dict(s) if s else None,
         conflicts=conflicts,
         price_history=prices,
-        listing_url=listing["url"] if listing else None,
+        listing_url=listing["url"],
+        link_check=dict(check) if check else None,
+        confirmed_days=days_since(listing["confirmed_at"]),
         distance_mi=geo.zip_distance_miles(home_zip, v["zip"]) if home_zip else None,
     )
 
@@ -244,24 +304,39 @@ def all_conflicts(conn: sqlite3.Connection, include_excluded: bool = False) -> l
 
 
 def match_counts(conn: sqlite3.Connection, model_key: str) -> dict[str, int]:
-    """Count of each verdict for a model (for header badges). Manually
-    dismissed cars are counted separately — they're handled, not pending."""
+    """Count of each verdict for a model (for header badges). Cars that look
+    sold and manually dismissed cars are counted separately — a badge saying
+    "12 ranked" should mean 12 you could still buy."""
     rows = conn.execute(
-        """SELECT m.verdict, COUNT(*) AS n FROM match_results m
-           JOIN vehicles v ON v.vin = m.vin
-           WHERE m.model_key = ? AND v.dismissed_at IS NULL
-           GROUP BY m.verdict""",
+        f"""SELECT m.verdict, v.dismissed_at IS NOT NULL AS dismissed,
+                   m.verdict != 'excluded' AND {_OFF_MARKET_SQL} AS off_market, COUNT(*) AS n
+            FROM match_results m JOIN vehicles v ON v.vin = m.vin
+            WHERE m.model_key = ? GROUP BY 1, 2, 3""",  # noqa: S608
         (model_key,),
     ).fetchall()
-    counts = {"ranked": 0, "needs_review": 0, "excluded": 0}
+    counts = {"ranked": 0, "needs_review": 0, "excluded": 0, "dismissed": 0, "off_market": 0}
     for r in rows:
-        counts[r["verdict"]] = r["n"]
-    counts["dismissed"] = conn.execute(
-        """SELECT COUNT(*) FROM match_results m JOIN vehicles v ON v.vin = m.vin
-           WHERE m.model_key = ? AND v.dismissed_at IS NOT NULL""",
-        (model_key,),
-    ).fetchone()[0]
+        key = "dismissed" if r["dismissed"] else "off_market" if r["off_market"] else r["verdict"]
+        counts[key] += r["n"]
     return counts
+
+
+def sold_check_status(conn: sqlite3.Connection, model_key: str) -> dict[str, Any]:
+    """How far to trust that sold cars are off this board: days since a full
+    pass last finished the job, and what the latest pass couldn't cover."""
+    last = conn.execute(
+        "SELECT gaps FROM sold_checks WHERE model_key = ? ORDER BY id DESC LIMIT 1",
+        (model_key,),
+    ).fetchone()
+    complete = conn.execute(
+        "SELECT MAX(checked_at) FROM sold_checks WHERE model_key = ? AND gaps = ''", (model_key,)
+    ).fetchone()[0]
+    days = days_since(complete)
+    return {
+        "days": days,
+        "gaps": last["gaps"] if last else "",
+        "overdue": days is None or days > STALE_DAYS,
+    }
 
 
 def latest_sync(conn: sqlite3.Connection) -> dict[str, Any] | None:

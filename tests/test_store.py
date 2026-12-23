@@ -32,9 +32,7 @@ def test_ranked_matches_sorts_score_desc_then_price_asc(seeded_settings):
     _add_vehicle(conn, "SORT_LO_DEAR", "c8_stingray", "ranked", 90.0, price=65000)
     _add_vehicle(conn, "SORT_LO_NOPRICE", "c8_stingray", "ranked", 90.0, price=None)
     # A favorite must NOT jump ahead of higher-scored cars.
-    conn.execute(
-        "UPDATE vehicles SET favorited_at='2026-07-16T00:00:00Z' WHERE vin='SORT_LO_DEAR'"
-    )
+    conn.execute("UPDATE vehicles SET favorited_at='2026-07-16T00:00:00Z' WHERE vin='SORT_LO_DEAR'")
     conn.commit()
     vins = [r.vin for r in store.ranked_matches(conn, "c8_stingray") if r.vin.startswith("SORT")]
     assert vins == ["SORT_HI", "SORT_LO_CHEAP", "SORT_LO_DEAR", "SORT_LO_NOPRICE"]
@@ -64,14 +62,26 @@ def test_ranked_matches_new_flag(seeded_settings):
 def test_match_counts(seeded_settings):
     conn = _conn(seeded_settings)
     counts = store.match_counts(conn, "c8_stingray")
-    assert counts == {"ranked": 0, "needs_review": 1, "excluded": 1, "dismissed": 0}
+    assert counts == {
+        "ranked": 0,
+        "needs_review": 1,
+        "excluded": 1,
+        "dismissed": 0,
+        "off_market": 0,
+    }
     # Dismissing a car moves it out of its verdict bucket into 'dismissed'.
     conn.execute(
         "UPDATE vehicles SET dismissed_at='2026-07-16T00:00:00Z' WHERE vin=?", (REVIEW_VIN,)
     )
     conn.commit()
     counts = store.match_counts(conn, "c8_stingray")
-    assert counts == {"ranked": 0, "needs_review": 0, "excluded": 1, "dismissed": 1}
+    assert counts == {
+        "ranked": 0,
+        "needs_review": 0,
+        "excluded": 1,
+        "dismissed": 1,
+        "off_market": 0,
+    }
 
 
 def test_vehicle_detail_assembles_everything(seeded_settings):

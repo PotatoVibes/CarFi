@@ -249,6 +249,18 @@ unchanged). Research, corpus counts, sources, rejected lookalikes:
 
 ---
 
+## Feature — listing freshness (2026-12-23)
+
+Sold cars had stopped being marked: a Marketcheck model year outgrew the free
+tier's 500-row window, which vetoed delisting for the whole model, and
+incrementals walked the entire market, so Auto.dev's quota ran out before full
+passes. Now: oversized queries split by price, absence is judged per feed and
+year, incrementals stop at the first page with nothing new, and a spent quota no
+longer aborts the run. `linkcheck.py` opens board cars' listing pages (one GET,
+gated as `listing_page`, never evading a block); `gone` needs positive evidence.
+
+---
+
 ## Call budget projection
 
 | Activity | Calls/month |

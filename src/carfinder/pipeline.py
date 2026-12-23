@@ -31,6 +31,7 @@ from .buildsheet import FOUND as SHEET_FOUND
 from .buildsheet import BuildSheet, BuildSheetFetcher
 from .buildsheet import vehicle_kwargs as sheet_vehicle_kwargs
 from .config import Settings
+from .linkcheck import GONE, LinkChecker
 from .models import Profile, Provenance, Vehicle
 from .notify import Notifier
 from .partsdeal import PartsDealFetcher
@@ -75,6 +76,8 @@ class PipelineStats:
     ai_cost_usd: float = 0.0
     ai_budget_exhausted: bool = False
     notified: int = 0
+    links_checked: int = 0  # listing pages judged this run
+    links_gone: int = 0
     # Marketcheck secondary-source walk (full passes only). None when the
     # source isn't configured or the run was incremental.
     mc_sync: SyncStats | None = None
@@ -97,9 +100,11 @@ class Pipeline:
         max_buildsheets_per_run: int = 100,
         secondary_source: ListingSource | None = None,
         partsdeal_fetchers: dict[str, PartsDealFetcher] | None = None,
+        link_checker: LinkChecker | None = None,
     ):
         self._conn = conn
         self._fetcher = fetcher
+        self._link_checker = link_checker
         self._buildsheet = buildsheet_fetcher
         self._max_buildsheets = max_buildsheets_per_run
         # make -> PartsDealFetcher for non-GM catalog decodes (CLAIMED-only
@@ -206,6 +211,28 @@ class Pipeline:
                 "listing data only and will fetch next run",
                 self._max_stickers,
             )
+        # After scoring, so newly ranked cars are checked in the same run.
+        if self._link_checker is not None:
+            self._check_links(
+                self._link_checker.due(profile.model_key), sync_stats.run_id, stats, progress
+            )
+        return stats
+
+    def _check_links(self, links, run_id, stats: PipelineStats, progress) -> None:
+        if not links:
+            return
+        counts = self._link_checker.check(links, run_id=run_id, progress=progress)
+        stats.links_checked += sum(counts.values())
+        stats.links_gone += counts[GONE]
+
+    def check_links(
+        self, profile: Profile, progress: Callable[[str], None] | None = None
+    ) -> PipelineStats:
+        """Open the board's listing pages that are due a look — no feed calls."""
+        run_id = f"links-{uuid4().hex[:8]}"
+        stats = PipelineStats(sync=SyncStats(run_id=run_id, mode="links"))
+        if self._link_checker is not None:
+            self._check_links(self._link_checker.due(profile.model_key), run_id, stats, progress)
         return stats
 
     def rescore(
@@ -274,6 +301,11 @@ class Pipeline:
             self._conn.commit()
             fetched = "no active listing — marked presumed sold"
 
+        if self._link_checker is not None:
+            links = self._link_checker.links_for(vin)
+            counts = self._link_checker.check(links, run_id=run_id, progress=progress)
+            if links and counts[GONE] == len(links):
+                fetched += " · listing page is gone"
         verdict = self._score_one(vin, profile, run_id, progress)
         return f"{vin}: {fetched} · {verdict}"
 
@@ -367,6 +399,15 @@ class Pipeline:
                 ", ".join(merged.uncovered),
             )
         merged.presumed_sold = self._engine.detect_delist(profile.model_key, seen, covered)
+        self._conn.execute(
+            "INSERT INTO sold_checks (model_key, checked_at, gaps) VALUES (?,?,?)",
+            (
+                profile.model_key,
+                self._now().strftime("%Y-%m-%dT%H:%M:%SZ"),
+                ", ".join(merged.uncovered),
+            ),
+        )
+        self._conn.commit()
         return merged
 
     def _sync_marketcheck_full(self, profile, run_id, progress) -> tuple[SyncStats | None, bool]:
@@ -963,6 +1004,7 @@ def _build(conn, settings: Settings, current_year: int, with_source: bool) -> Pi
         buildsheet_fetcher=buildsheet_fetcher,
         secondary_source=secondary,
         partsdeal_fetchers=partsdeal_fetchers,
+        link_checker=LinkChecker(conn, guard),
     )
 
 

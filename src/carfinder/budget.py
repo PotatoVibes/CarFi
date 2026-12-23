@@ -32,6 +32,7 @@ BUILDSHEET = "gm_buildsheet"
 MARKETCHECK = "marketcheck"
 BMW_PARTSDEAL = "bmw_partsdeal"
 TOYOTA_PARTSDEAL = "toyota_partsdeal"
+LISTING_PAGE = "listing_page"
 
 # Metering kinds.
 COUNT = "count"
@@ -112,6 +113,11 @@ class BudgetGuard:
             ),
             TOYOTA_PARTSDEAL: ProviderBudget(
                 TOYOTA_PARTSDEAL, COUNT, float(settings.monthly_call_cap_partsdeal)
+            ),
+            # Dealer listing pages (linkcheck.py): free; the cap is a
+            # politeness backstop.
+            LISTING_PAGE: ProviderBudget(
+                LISTING_PAGE, COUNT, float(settings.monthly_call_cap_linkcheck)
             ),
         }
         return cls(conn, providers)

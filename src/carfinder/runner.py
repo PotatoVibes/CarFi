@@ -74,6 +74,23 @@ def run_sync(
     return results
 
 
+def run_link_check(
+    conn: sqlite3.Connection,
+    settings: Settings,
+    current_year: int,
+    config_dir: str | Path = "config",
+    progress: Callable[[str], None] | None = None,
+    only_model: str | None = None,
+) -> dict[str, PipelineStats]:
+    """Open the listing pages of cars on the board to weed out dead links. No
+    feed calls, so it works with no API key and a spent Auto.dev quota."""
+    pipeline = build_rescore_pipeline(conn, settings, current_year)
+    return {
+        p.model_key: pipeline.check_links(p, progress=_prefixed(progress, p.name))
+        for p in _selected(config_dir, only_model)
+    }
+
+
 def run_rescore(
     conn: sqlite3.Connection,
     settings: Settings,

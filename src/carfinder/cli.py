@@ -110,6 +110,33 @@ def sync(
 
 
 @app.command()
+def check_links(
+    model: str = typer.Option(None, help="Only this model_key (e.g. ct4v_blackwing)"),
+) -> None:
+    """Open the listing pages of cars on the board and hide the dead ones.
+
+    Uses no Auto.dev or Marketcheck quota. Syncs already do this for links due
+    a check; run it on its own to clean the board between syncs."""
+    from datetime import UTC, datetime
+
+    from .runner import run_link_check
+
+    settings = load_settings()
+    conn = bootstrap(settings.db_path)
+    try:
+        results = run_link_check(
+            conn, settings, datetime.now(UTC).year, config_dir=settings.config_dir, only_model=model
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    finally:
+        conn.close()
+    for model_key, s in results.items():
+        typer.echo(f"  {model_key}: {s.links_checked} links checked, {s.links_gone} dead")
+    _note_paused(settings.config_dir, model)
+
+
+@app.command()
 def rescore(
     only_model: str = typer.Option(
         None,

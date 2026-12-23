@@ -59,6 +59,10 @@ uv run carfinder serve       # → http://127.0.0.1:8000   (Docker: already runn
   GTLM C8.R, 70th Anniversary, Watkins Glen IMSA, A91-MT…) — hover either for
   what it means. A dimmed medal is a *claimed* edition: only the listing says so.
   The **medal only** checkbox filters to special editions.
+  Cars that look **sold** are hidden (favorites stay, badged); *show N sold / dead
+  links* brings them back. **Confirmed** says how long ago a feed listed the car
+  or its page was seen up — amber past two weeks. A banner appears when no recent
+  full pass could rule out sold cars.
 - **Car detail** — every hard requirement with a ✓/✗ and a *verified / claimed /
   unknown* tag, the soft-score bars, the special edition (if any) and the
   evidence behind it, highlight badges, price history, any
@@ -87,6 +91,18 @@ Browsing needs **no API keys** — it only reads the local database.
   incremental syncs and a **Sunday** full pass. (Disable with `carfinder serve
   --no-scheduler`.) For a headless box, point Windows Task Scheduler or cron at
   `carfinder sync` instead.
+
+### How sold cars are caught
+
+- **Feeds:** a full pass marks a car *presumed sold* when every feed that lists it
+  was walked to the end without finding it — twice, or once if it had already gone
+  unseen for 14 days. If a feed couldn't be finished (quota used up, site error),
+  only the cars it could have hidden are left alone, and the finish message says
+  what was missed: **"⚠ sold check incomplete: …"**.
+- **Links:** after every sync (or on **Check links** / `carfinder check-links`),
+  each board car's listing page is opened. Gone (404), bounced to the dealer's
+  inventory, or marked sold hides the car. Many sites (CarMax, Carvana, CARFAX…)
+  block automated checks; those stay on the board as unverified. No API quota used.
 
 ### Parking a model (per-model auto-sync)
 

@@ -634,3 +634,24 @@ def test_matches_rows_link_straight_to_the_listing(seeded_settings):
     # A car with no usable listing URL gets no button (and no dead href).
     other = c.get("/m/c8_stingray").text
     assert REVIEW_VIN in other and "View listing" not in other
+
+
+def test_sold_cars_are_hidden_until_asked_for(seeded_settings):
+    from carfinder import db
+
+    conn = db.connect(seeded_settings.db_path)
+    conn.execute("UPDATE vehicles SET status='presumed_sold' WHERE vin=?", (BW_VIN,))
+    conn.commit()
+    conn.close()
+    c = _client(seeded_settings)
+    board = c.get("/m/ct4v_blackwing").text
+    assert BW_VIN not in board and "show 1 sold / dead links" in board
+    assert "0 ranked" in board
+    shown = c.get("/m/ct4v_blackwing?show_sold=true&show_dismissed=true").text
+    assert BW_VIN in shown
+    # Toggles combine: hiding sold keeps the dismissed view on.
+    assert 'href="/m/ct4v_blackwing?show_dismissed=true"' in shown
+
+
+def test_board_admits_when_sold_cars_cant_be_ruled_out(seeded_settings):
+    assert "finished a sold-car check yet" in _client(seeded_settings).get("/m/c8_stingray").text
