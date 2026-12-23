@@ -201,6 +201,17 @@
     main.style.minWidth = "min(100%, " +
       (oneLine + parseFloat(pad.paddingLeft) + parseFloat(pad.paddingRight)) + "px)";
 
+    // Favorite, dismiss, the show/hide links and syncs all reload the page.
+    // Keep this model's filters and sort for the life of the browser tab.
+    const viewKey = "view:" + location.pathname;
+    const saved = JSON.parse(sessionStorage.getItem(viewKey)) || {};
+    let sortKey = null, asc = false;
+    function saveView(scroll) {
+      sessionStorage.setItem(viewKey, JSON.stringify({
+        q: q.value, verdict: verdictSel.value, fav: favOnly.checked,
+        edition: editionOnly.checked, sortKey: sortKey, asc: asc, scroll: scroll }));
+    }
+
     function applyFilter() {
       const needle = q.value.trim().toLowerCase();
       const verdict = verdictSel.value;
@@ -221,35 +232,53 @@
       count.textContent = shown === rows.length
         ? rows.length + " cars" : shown + " of " + rows.length + " cars";
     }
-    q.addEventListener("input", applyFilter);
-    verdictSel.addEventListener("change", applyFilter);
-    favOnly.addEventListener("change", applyFilter);
-    editionOnly.addEventListener("change", applyFilter);
-    applyFilter();
+    function onFilter() { applyFilter(); saveView(); }
+    q.addEventListener("input", onFilter);
+    verdictSel.addEventListener("change", onFilter);
+    favOnly.addEventListener("change", onFilter);
+    editionOnly.addEventListener("change", onFilter);
 
-    let sortKey = null, asc = false;
+    function sortBy(th, ascending) {
+      const key = th.dataset.key;
+      sortKey = key;
+      asc = ascending;
+      const num = th.hasAttribute("data-num");
+      rows.sort(function (a, b) {
+        const av = num ? parseFloat(a.dataset[key]) : a.dataset[key];
+        const bv = num ? parseFloat(b.dataset[key]) : b.dataset[key];
+        const cmp = num ? av - bv : String(av).localeCompare(String(bv));
+        return asc ? cmp : -cmp;
+      });
+      rows.forEach(function (tr) { tbody.appendChild(tr); });
+      document.querySelectorAll("#matches th .dir").forEach(function (s) { s.remove(); });
+      const dir = document.createElement("span");
+      dir.className = "dir";
+      dir.textContent = asc ? " ↑" : " ↓";
+      th.appendChild(dir);
+    }
     document.querySelectorAll("#matches th[data-key]").forEach(function (th) {
       th.addEventListener("click", function () {
         const key = th.dataset.key;
         // First click: descending, except distance and confirmed (nearest /
         // freshest first is what you want when scanning).
-        asc = sortKey === key ? !asc : key === "dist" || key === "confirmed";
-        sortKey = key;
-        const num = th.hasAttribute("data-num");
-        rows.sort(function (a, b) {
-          const av = num ? parseFloat(a.dataset[key]) : a.dataset[key];
-          const bv = num ? parseFloat(b.dataset[key]) : b.dataset[key];
-          const cmp = num ? av - bv : String(av).localeCompare(String(bv));
-          return asc ? cmp : -cmp;
-        });
-        rows.forEach(function (tr) { tbody.appendChild(tr); });
-        document.querySelectorAll("#matches th .dir").forEach(function (s) { s.remove(); });
-        const dir = document.createElement("span");
-        dir.className = "dir";
-        dir.textContent = asc ? " ↑" : " ↓";
-        th.appendChild(dir);
+        sortBy(th, sortKey === key ? !asc : key === "dist" || key === "confirmed");
+        saveView();
       });
     });
+
+    q.value = saved.q || "";
+    verdictSel.value = saved.verdict || "";
+    if (verdictSel.selectedIndex < 0) verdictSel.value = "";  // "excluded" now hidden
+    favOnly.checked = !!saved.fav;
+    editionOnly.checked = !!saved.edition;
+    const sorted = document.querySelector('#matches th[data-key="' + saved.sortKey + '"]');
+    if (sorted) sortBy(sorted, saved.asc);
+    applyFilter();
+
+    // Favorite / dismiss: come back to the same spot, once.
+    if (saved.scroll) window.scrollTo(0, saved.scroll);
+    saveView();
+    tbody.addEventListener("submit", function () { saveView(window.scrollY); });
   })();
 </script>
 {% endblock %}
