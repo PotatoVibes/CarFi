@@ -620,3 +620,17 @@ def test_detail_page_has_listing_form(seeded_settings):
     r = _client(seeded_settings).get(f"/v/{BW_VIN}").text
     assert f'action="/v/{BW_VIN}/listing"' in r
     assert "Save listing info" in r
+
+
+# --- view-listing button on the model page ------------------------------------
+
+
+def test_matches_rows_link_straight_to_the_listing(seeded_settings):
+    c = _client(seeded_settings)
+    board = c.get("/m/ct4v_blackwing").text
+    assert re.search(
+        r'<a class="btn-link" href="https://dealer\.example/bw-listing" target="_blank"', board
+    )
+    # A car with no usable listing URL gets no button (and no dead href).
+    other = c.get("/m/c8_stingray").text
+    assert REVIEW_VIN in other and "View listing" not in other

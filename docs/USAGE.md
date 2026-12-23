@@ -62,7 +62,8 @@ uv run carfinder serve       # → http://127.0.0.1:8000   (Docker: already runn
 - **Car detail** — every hard requirement with a ✓/✗ and a *verified / claimed /
   unknown* tag, the soft-score bars, the special edition (if any) and the
   evidence behind it, highlight badges, price history, any
-  cross-source conflicts, a **view listing ↗** link to the dealer's page, and a
+  cross-source conflicts, a **view listing ↗** link (also a button on every row
+  of the model page) to the dealer's page, and a
   link to the actual **window-sticker PDF**.
 - **Budget** — how much of each month's quota you've used.
 - **Conflicts** — where a listing disagreed with the window sticker.

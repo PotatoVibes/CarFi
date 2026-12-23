@@ -119,7 +119,10 @@
       <td><a class="muted" style="font-size:12px; font-family:ui-monospace, monospace"
              href="https://www.google.com/search?q={{ r.vin }}" target="_blank" rel="noopener"
              title="search this VIN on Google">{{ r.vin }}</a></td>
-      <td><a href="/v/{{ r.vin }}">detail →</a></td>
+      <td style="white-space:nowrap">
+        {% if r.listing_url %}<a class="btn-link" href="{{ r.listing_url }}" target="_blank" rel="noopener noreferrer"
+           title="open the dealer's listing in a new tab">View listing ↗</a>{% endif %}
+        <a href="/v/{{ r.vin }}">detail →</a></td>
       <td style="white-space:nowrap">
         {% set back = request.url.path ~ ("?" ~ request.url.query if request.url.query else "") %}
         <form method="post" action="/favorite/{{ r.vin }}?next={{ back | urlencode }}"
@@ -142,6 +145,9 @@
 </table>
 
 <style>
+  #matches .btn-link { display: inline-block; padding: 2px 9px; margin-right: 8px;
+    border: 1px solid #262b36; border-radius: 6px; background: #171a21; font-size: 12px; }
+  #matches .btn-link:hover { border-color: #6ea8ff; text-decoration: none; }
   #matches th[data-key] { cursor: pointer; user-select: none; white-space: nowrap; }
   #matches th[data-key]:hover { color: #e6e6e6; }
   #matches th .dir { color: #6ea8ff; }

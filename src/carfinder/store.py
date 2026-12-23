@@ -16,6 +16,15 @@ from . import geo
 _VERDICT_RANK = {"ranked": 0, "needs_review": 1, "excluded": 2}
 
 
+# The link to offer for a car: the most recently seen listing that has a real
+# URL. LIKE 'http%' also filters junk fragment "urls" stored before the
+# ingest-side fix (Auto.dev sends e.g. '#-497629...' for some rows). Correlated
+# on v.vin, so callers must alias vehicles as v.
+_BEST_URL_SQL = """(SELECT l.url FROM listings l
+        WHERE l.vin = v.vin AND l.url LIKE 'http%'
+        ORDER BY l.last_seen DESC LIMIT 1)"""
+
+
 @dataclass
 class MatchRow:
     vin: str
@@ -45,6 +54,7 @@ class MatchRow:
     edition: str | None = None  # factory special-edition label (editions.py)
     edition_provenance: str | None = None  # verified | claimed
     edition_bonus: float = 0.0
+    listing_url: str | None = None  # best http(s) link across sources
 
     @property
     def location(self) -> str | None:
@@ -83,17 +93,18 @@ def ranked_matches(
     # Filter in SQL, not Python: the default view shows a few dozen cars out of
     # thousands of rows, and fetching the excluded bulk just to drop it was the
     # slowest part of every board render.
-    sql = """
+    sql = f"""
         SELECT v.vin, m.model_key, v.year, v.make, v.model, v.trim, v.color,
                v.miles, v.price, m.verdict, m.total, m.soft_score, m.highlight_bonus,
                v.status, s.status AS sticker_status, v.first_seen, v.dismissed_at,
                v.favorited_at, v.city, v.state, v.zip, m.color_family, m.paint_name,
-               m.edition, m.edition_provenance, m.edition_bonus
+               m.edition, m.edition_provenance, m.edition_bonus,
+               {_BEST_URL_SQL} AS listing_url
         FROM match_results m
         JOIN vehicles v ON v.vin = m.vin
         LEFT JOIN stickers s ON s.vin = v.vin
         WHERE m.model_key = ?
-        """
+        """  # noqa: S608 -- interpolates a module constant only
     if not include_excluded:
         sql += " AND m.verdict != 'excluded'"
     if not include_dismissed:
@@ -129,6 +140,7 @@ def ranked_matches(
             edition=r["edition"],
             edition_provenance=r["edition_provenance"],
             edition_bonus=r["edition_bonus"],
+            listing_url=r["listing_url"],
         )
         for r in rows
     ]
@@ -184,11 +196,8 @@ def vehicle_detail(
             "SELECT price, observed_at FROM price_history WHERE vin = ? ORDER BY id", (vin,)
         ).fetchall()
     ]
-    # LIKE 'http%' also filters junk fragment "urls" already stored before
-    # the ingest-side fix (Auto.dev sends e.g. '#-497629...' for some rows).
     listing = conn.execute(
-        "SELECT url FROM listings WHERE vin = ? AND url LIKE 'http%' "
-        "ORDER BY last_seen DESC LIMIT 1",
+        f"SELECT {_BEST_URL_SQL} AS url FROM vehicles v WHERE v.vin = ?",  # noqa: S608
         (vin,),
     ).fetchone()
     return VehicleDetail(
