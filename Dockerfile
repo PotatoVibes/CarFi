@@ -2,7 +2,7 @@
 FROM python:3.12-slim
 
 # uv for fast, reproducible installs from the committed lockfile.
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+RUN pip install --no-cache-dir uv
 
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
