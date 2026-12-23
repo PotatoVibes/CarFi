@@ -96,12 +96,16 @@ def sync(
         if s.mc_sync is not None:
             mc = f", marketcheck {s.mc_sync.new_vins} new"
             if s.mc_failed:
-                mc += " (PARTIAL — a segment failed; delist skipped)"
+                mc += " (PARTIAL — a segment failed)"
         typer.echo(
             f"  {model_key}: {s.scored} scored ({s.ranked} ranked, {s.needs_review} review, "
             f"{s.excluded} excluded), {s.sync.new_vins} new{mc}, "
-            f"{s.stickers_fetched} sticker fetches"
+            f"{s.stickers_fetched} sticker fetches, {len(s.sync.presumed_sold)} presumed sold"
         )
+        if s.sync.budget_exhausted:
+            typer.echo("    ! Auto.dev monthly budget used up — results incomplete")
+        if s.sync.uncovered:
+            typer.echo(f"    ! sold check incomplete: {', '.join(s.sync.uncovered)}")
     _note_paused(settings.config_dir, model)
 
 

@@ -86,10 +86,17 @@ def _summarize_sync(results: dict[str, PipelineStats]) -> str:
         parts.append(f"{fetched} sticker fetches")
     if sold:
         parts.append(f"{sold} presumed sold")
-    if any(s.sync.truncated for s in results.values()):
+    if any(s.sync.budget_exhausted for s in results.values()):
+        parts.append("⚠ Auto.dev monthly budget used up — results incomplete")
+    elif any(s.sync.truncated for s in results.values()):
         parts.append("⚠ page ceiling hit — results incomplete")
     if any(s.mc_failed for s in results.values()):
-        parts.append("⚠ marketcheck partial — delist skipped")
+        parts.append("⚠ marketcheck partial")
+    uncovered = [
+        f"{key} ({', '.join(s.sync.uncovered)})" for key, s in results.items() if s.sync.uncovered
+    ]
+    if uncovered:
+        parts.append("⚠ sold check incomplete: " + "; ".join(uncovered))
     return " · ".join(parts)
 
 

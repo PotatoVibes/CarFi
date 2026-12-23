@@ -104,7 +104,7 @@ Tasks:
 1. `ListingSource` protocol; `AutoDevSource` implementation (all calls through BudgetGuard)
 2. Query builder from requirement profile → prefilter params, e.g. `vehicle.make=Chevrolet&vehicle.model=Corvette&vehicle.year=2022-2026&retailListing.price=1-68000` (prefilter bounds slightly wider than hard bounds so fuzzy-band cars aren't excluded server-side)
 3. `?select=` projection to trim payloads
-4. Incremental sync: `sort=createdAt.desc`, walk pages of 20, stop when a full page of already-known VINs with unchanged prices is hit; weekly full pass for price drops + delist detection (missing VIN across 2 full passes → mark `presumed_sold`)
+4. Incremental sync: `sort=createdAt.desc`, walk pages of 20, stop at the first page with no new VINs (2026-12-23: was "known VINs with unchanged prices", which never triggered on live data and burned the quota); weekly full pass for price drops + delist detection (missing VIN across 2 full passes, or 1 after 14 days unseen → mark `presumed_sold`, judged per feed and model year actually walked to the end)
 5. Schema: `listings` (per-source), `vehicles` (VIN PK, merged view), `price_history`, `stickers`, `sync_runs`
 6. Pipeline: sync → new VINs → sticker fetch → parse → score → persist match results
 7. Marketcheck: `MarketcheckSource` stub implementing the protocol, disabled by default

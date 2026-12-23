@@ -3,16 +3,18 @@
 Covers the integration contract: full passes walk Marketcheck before Auto.dev
 (primary wins last-writer-wins on shared vehicles fields), VINs from either
 feed score identically, delisting runs once on the union of both feeds' seen
-sets, a Marketcheck failure never sinks the run (but does veto delisting), and
-incremental runs skip Marketcheck entirely.
+sets and only judges cars whose feeds were walked to the end, and a Marketcheck
+failure never sinks the run.
 """
 
 from __future__ import annotations
 
+import random
 from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
+import pytest
 
 from carfinder import db
 from carfinder.budget import GM_STICKER, BudgetGuard, ProviderBudget
@@ -110,14 +112,28 @@ B_VIN = "1G1YZZZZZZ5000002"  # marketcheck-only
 C_VIN = "1G1YZZZZZZ5000003"  # autodev-only
 
 
-def _seed_active(conn, vin, missing_passes=0):
+def _seed_active(
+    conn, vin, missing_passes=0, sources=("autodev",), year=None, last_seen="2026-07-10T00:00:00Z"
+):
+    """An active car previously listed by `sources` (5 days before Clock)."""
     conn.execute(
-        """INSERT INTO vehicles (vin, model_key, status, missing_passes, first_seen, last_seen)
-           VALUES (?, 'c8_stingray', 'active', ?, '2026-07-01T00:00:00Z',
-                   '2026-07-01T00:00:00Z')""",
-        (vin, missing_passes),
+        """INSERT INTO vehicles
+           (vin, model_key, year, status, missing_passes, first_seen, last_seen)
+           VALUES (?, 'c8_stingray', ?, 'active', ?, '2026-07-01T00:00:00Z', ?)""",
+        (vin, year, missing_passes, last_seen),
     )
+    for source in sources:
+        conn.execute(
+            """INSERT INTO listings (source, vin, raw_json, first_seen, last_seen)
+               VALUES (?, ?, '{}', '2026-07-01T00:00:00Z', ?)""",
+            (source, vin, last_seen),
+        )
     conn.commit()
+
+
+def _state(conn, vin):
+    r = conn.execute("SELECT status, missing_passes FROM vehicles WHERE vin=?", (vin,)).fetchone()
+    return r["status"], r["missing_passes"]
 
 
 # --- ingestion + merge -------------------------------------------------------
@@ -190,21 +206,169 @@ def test_delist_runs_on_union_of_both_feeds():
     assert x in stats.sync.presumed_sold
 
 
-def test_marketcheck_failure_survives_run_but_vetoes_delist():
+def test_marketcheck_failure_survives_run_but_protects_its_cars():
     mc = FailingMarketcheck()
     pipe, conn, _ = _pipeline([_row(C_VIN, "autodev", price=62000, year=2023)], mc)
-    # One miss from delisting; with marketcheck dead, absence proves nothing.
+    # One miss from delisting; marketcheck lists it but is dead, so absence
+    # proves nothing.
     x = "1G1YZZZZZZ5000009"
-    _seed_active(conn, x, missing_passes=1)
+    _seed_active(conn, x, missing_passes=1, sources=("autodev", "marketcheck"))
+    # Marketcheck never listed this one, so its outage is irrelevant.
+    y = "1G1YZZZZZZ5000010"
+    _seed_active(conn, y, missing_passes=1)
 
     stats = pipe.run(_profile(), mode="full", run_id="r1")
 
     assert mc.calls == 1  # it tried
     assert stats.mc_failed is True
     assert stats.scored == 1  # primary work still landed
-    row = conn.execute("SELECT status, missing_passes FROM vehicles WHERE vin=?", (x,)).fetchone()
-    assert row["status"] == "active" and row["missing_passes"] == 1  # untouched
-    assert stats.sync.presumed_sold == []
+    assert _state(conn, x) == ("active", 1)  # untouched
+    assert stats.sync.presumed_sold == [y]
+    assert stats.sync.uncovered == ["marketcheck"]
+
+
+def test_long_unseen_car_needs_only_one_miss():
+    mc = FakeMarketcheck([])
+    pipe, conn, _ = _pipeline([_row(C_VIN, "autodev", price=62000, year=2023)], mc)
+    old, recent = "1G1YZZZZZZ5000011", "1G1YZZZZZZ5000012"
+    _seed_active(conn, old, last_seen="2026-06-20T00:00:00Z")
+    _seed_active(conn, recent)
+    pipe.run(_profile(), mode="full", run_id="r1")
+    assert _state(conn, old) == ("presumed_sold", 1)
+    assert _state(conn, recent) == ("active", 1)  # could be a feed hiccup
+
+
+def test_hand_tracked_cars_are_never_judged_by_feed_absence():
+    pipe, conn, _ = _pipeline([], FakeMarketcheck([]))
+    typed, pasted = "1G1YZZZZZZ5000013", "1G1YZZZZZZ5000014"
+    _seed_active(conn, typed, missing_passes=1, sources=())
+    _seed_active(conn, pasted, missing_passes=1, sources=("manual",))
+    pipe.run(_profile(), mode="full", run_id="r1")
+    assert _state(conn, typed) == _state(conn, pasted) == ("active", 1)
+
+
+# --- the free tier's 500-row window -------------------------------------------
+
+
+class WindowedMarketcheck:
+    """Answers year/price_range queries from a stock list, and like the real
+    free tier refuses any page that starts past `window_rows`."""
+
+    name = "marketcheck"
+    window_rows = 500
+
+    def __init__(self, rows):
+        self.rows = rows
+        self.queries: list[tuple] = []
+
+    def search_page(self, params, page=1, sort="createdAt.desc", run_id=None):
+        start = (page - 1) * 50
+        if start >= self.window_rows:
+            req = httpx.Request("GET", "https://api.example/search")
+            raise httpx.HTTPStatusError(
+                "422", request=req, response=httpx.Response(422, request=req)
+            )
+        if page == 1:
+            self.queries.append((params.get("year"), params.get("price_range")))
+        rows = self.rows if params.get("has_price") != "false" else []
+        if params.get("year"):
+            rows = [r for r in rows if r.year == int(params["year"])]
+        if params.get("price_range"):
+            lo, hi = map(int, params["price_range"].split("-"))
+            rows = [r for r in rows if lo <= r.price <= hi]
+        got = rows[start : start + 50]
+        return Page(rows=got, total=len(rows), has_next=start + len(got) < len(rows))
+
+
+def _year_profile():
+    from carfinder.models import Profile
+
+    return Profile(
+        name="Test",
+        model_key="c8_stingray",
+        query={
+            "make": "Chevrolet",
+            "model": "Corvette",
+            "year_min": 2022,
+            "year_max": 2023,
+            "price_max": 83000,
+        },
+    )
+
+
+def _stock(n, year=2023):
+    # Prices bunch up near the top like the real market (55-80k of a 1-83k band).
+    return [
+        _row(f"1G1YWW{year % 100}{i:09d}", "marketcheck", price=55000 + i * 40, year=year)
+        for i in range(n)
+    ]
+
+
+@pytest.mark.parametrize("page_one_is_a_fair_sample", [True, False])
+def test_oversized_year_is_split_by_price_so_sold_cars_are_found(page_one_is_a_fair_sample):
+    """Prod's bug: 2023 Corvettes outgrew 500 rows, the walk was cut off, and
+    sold detection silently switched off for the whole model."""
+    stock = _stock(620)  # cheapest first: a page-1 median is way off
+    if page_one_is_a_fair_sample:
+        random.Random(1).shuffle(stock)
+    mc = WindowedMarketcheck(stock)
+    pipe, conn, _ = _pipeline([], mc)
+    pipe._max_stickers = 0
+    sold = "1G1YZZZZZZ5000009"
+    _seed_active(conn, sold, missing_passes=1, sources=("marketcheck",), year=2023)
+    stats = pipe.run(_year_profile(), mode="full", run_id="r1")
+
+    assert len(set(stats.mc_sync.seen_vins)) == 620  # nothing hidden
+    assert stats.sync.uncovered == []
+    assert stats.mc_sync.truncated is False
+    assert _state(conn, sold) == ("presumed_sold", 2)
+    queries = len([q for q in mc.queries if q[0] == "2023"])
+    # Split at a representative median, one cut is enough.
+    assert queries == 3 if page_one_is_a_fair_sample else queries <= 7
+
+
+def test_unsplittable_year_only_protects_its_own_cars():
+    # 501+ cars at one price can't be divided: 2023 stays unknown, 2022 doesn't.
+    rows = [_row(f"1G1YWW23{i:09d}", "marketcheck", price=60000, year=2023) for i in range(520)]
+    mc = WindowedMarketcheck(rows)
+    pipe, conn, _ = _pipeline([], mc)
+    pipe._max_stickers = 0
+    a, b = "1G1YZZZZZZ5000022", "1G1YZZZZZZ5000023"
+    _seed_active(conn, a, missing_passes=1, sources=("marketcheck",), year=2022)
+    _seed_active(conn, b, missing_passes=1, sources=("marketcheck",), year=2023)
+    stats = pipe.run(_year_profile(), mode="full", run_id="r1")
+    assert _state(conn, a) == ("presumed_sold", 2)
+    assert _state(conn, b) == ("active", 1)
+    assert stats.sync.uncovered == ["marketcheck 2023"]
+    assert len(mc.queries) < 20  # the depth cap stops runaway splitting
+
+
+# --- Auto.dev quota used up -----------------------------------------------------
+
+
+class BrokeSource(FakeSource):
+    def search_page(self, params, page=1, sort="createdAt.desc", run_id=None):
+        from carfinder.budget import BudgetExceeded
+
+        self.calls += 1
+        raise BudgetExceeded("autodev: call blocked")
+
+
+def test_exhausted_autodev_quota_still_scores_and_judges_marketcheck_cars():
+    pipe, conn, _ = _pipeline([], FakeMarketcheck([_row(B_VIN, "marketcheck", year=2023)]))
+    pipe._engine._source = BrokeSource([])
+    mc_only, both = "1G1YZZZZZZ5000031", "1G1YZZZZZZ5000032"
+    _seed_active(conn, mc_only, missing_passes=1, sources=("marketcheck",))
+    _seed_active(conn, both, missing_passes=1, sources=("autodev", "marketcheck"))
+    stats = pipe.run(_profile(), mode="full", run_id="r1")
+    assert stats.scored == 1  # B_VIN isn't stranded unscored
+    assert stats.sync.budget_exhausted is True
+    assert _state(conn, mc_only) == ("presumed_sold", 2)
+    assert _state(conn, both) == ("active", 1)
+    # The run is recorded as finished, not "still running" forever.
+    assert (
+        conn.execute("SELECT COUNT(*) FROM sync_runs WHERE finished_at IS NULL").fetchone()[0] == 0
+    )
 
 
 # --- mode gating ---------------------------------------------------------------

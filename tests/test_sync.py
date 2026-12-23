@@ -97,13 +97,15 @@ def test_incremental_stops_on_full_page_of_known_unchanged():
     assert src.calls == 1
 
 
-def test_price_change_prevents_early_stop_and_appends_history():
+def test_price_change_is_recorded_but_does_not_prolong_the_walk():
     eng, conn, src = _engine([[_row("A", 60000)]])
     eng.sync(PARAMS, "c8_stingray", run_id="r1")
-    src.pages = [[_row("A", 57000)]]  # price drop
+    # Price drop on a known car, with more pages below. Prices change on most
+    # deep pages, so walking on would cover the whole market every time.
+    src.pages = [[_row("A", 57000)], [_row("OLD", 1)]]
     stats = eng.sync(PARAMS, "c8_stingray", run_id="r2")
     assert stats.price_changes == 1 and stats.updated_vins == 1
-    assert stats.stopped_early is False
+    assert stats.stopped_early is True and stats.pages_fetched == 1
     hist = conn.execute("SELECT price FROM price_history WHERE vin='A' ORDER BY id").fetchall()
     assert [h[0] for h in hist] == [60000, 57000]
     veh_price = conn.execute("SELECT price FROM vehicles WHERE vin='A'").fetchone()[0]

@@ -127,8 +127,9 @@ The design goal is that you *cannot* accidentally overspend. Still, know these:
   `BudgetGuard`). GM window stickers are free. Anthropic is capped at `$2/mo`.
 - **`sync --full` is the expensive one** — it walks every page. A C8 full pass is
   roughly **85–90 Auto.dev calls** (there are ~1,700 in-band listings). An
-  **incremental** sync stops as soon as it hits cars it already knows, so it's
-  usually just a handful of calls. **Don't loop `--full`** — once a week is the
+  **incremental** sync stops at the first page with no new cars, so it's
+  usually just a handful of calls (price drops on known cars wait for the full
+  pass). **Don't loop `--full`** — once a week is the
   intent, which is exactly what the scheduler does.
 - Every call is recorded and hard-capped. If you hit a cap mid-sync, the sync
   **stops cleanly** rather than overspending — check the **Budget** page.

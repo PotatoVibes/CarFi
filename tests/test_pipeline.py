@@ -524,9 +524,15 @@ def _year_row(vin, year):
 def _seed_active_vehicle(conn, vin, model_key="c8_stingray"):
     ts = "2026-07-01T00:00:00Z"
     conn.execute(
-        """INSERT INTO vehicles (vin, model_key, status, missing_passes, first_seen, last_seen)
-           VALUES (?, ?, 'active', 0, ?, ?)""",
+        """INSERT INTO vehicles
+           (vin, model_key, year, status, missing_passes, first_seen, last_seen)
+           VALUES (?, ?, 2022, 'active', 0, ?, ?)""",
         (vin, model_key, ts, ts),
+    )
+    conn.execute(
+        """INSERT INTO listings (source, vin, raw_json, first_seen, last_seen)
+           VALUES ('autodev', ?, '{}', ?, ?)""",
+        (vin, ts, ts),
     )
     conn.commit()
 
