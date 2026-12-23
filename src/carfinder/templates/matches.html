@@ -162,7 +162,13 @@
 </table>
 
 <style>
-  main { max-width: 1320px; }  /* the table needs more than the default column */
+  /* The page is exactly as wide as the table needs to show each row on one
+     line; cells only wrap once the screen is narrower than that. Everything
+     else fits itself to that width instead of adding to it. */
+  html { scrollbar-gutter: stable; }  /* no sideways nudge when a filter empties the page */
+  main { width: fit-content; max-width: 100%; }
+  main > :not(#matches) { width: 0; min-width: 100%; }
+  #matches { width: auto; }
   #matches .btn-link { display: inline-block; padding: 2px 9px; margin-right: 8px;
     border: 1px solid; border-radius: 6px; font-size: 12px; }
   #matches .btn-link.live { color: #7ee29a; background: #16391f; border-color: #2b6b3c; }
@@ -183,6 +189,17 @@
     const favOnly = document.getElementById("fav-only");
     const editionOnly = document.getElementById("edition-only");
     const count = document.getElementById("row-count");
+
+    // Hold the full table's width, so filtering to narrower rows doesn't
+    // shift the page (and the filter box) while you type.
+    const table = document.getElementById("matches");
+    const main = table.parentElement;
+    table.style.width = "max-content";
+    const oneLine = Math.ceil(table.getBoundingClientRect().width);
+    table.style.width = "";
+    const pad = getComputedStyle(main);
+    main.style.minWidth = "min(100%, " +
+      (oneLine + parseFloat(pad.paddingLeft) + parseFloat(pad.paddingRight)) + "px)";
 
     function applyFilter() {
       const needle = q.value.trim().toLowerCase();
