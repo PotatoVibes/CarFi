@@ -137,8 +137,8 @@
              href="https://www.google.com/search?q={{ r.vin }}" target="_blank" rel="noopener"
              title="search this VIN on Google">{{ r.vin }}</a></td>
       <td style="white-space:nowrap">
-        {% if r.listing_url %}<a class="btn-link" href="{{ r.listing_url }}" target="_blank" rel="noopener noreferrer"
-           title="open the dealer's listing in a new tab">View listing ↗</a>{% endif %}
+        {% if r.listing_url %}<a class="btn-link {{ r.link_status }}" href="{{ r.listing_url }}" target="_blank" rel="noopener noreferrer"
+           title="{{ {'live': 'Confirmed', 'gone': 'Dead link', 'unknown': 'Unknown'}[r.link_status] }}: {{ r.link_note }}">View listing ↗</a>{% endif %}
         <a href="/v/{{ r.vin }}">detail →</a></td>
       <td style="white-space:nowrap">
         {% set back = request.url.path ~ ("?" ~ request.url.query if request.url.query else "") %}
@@ -164,8 +164,11 @@
 <style>
   main { max-width: 1320px; }  /* the table needs more than the default column */
   #matches .btn-link { display: inline-block; padding: 2px 9px; margin-right: 8px;
-    border: 1px solid #262b36; border-radius: 6px; background: #171a21; font-size: 12px; }
-  #matches .btn-link:hover { border-color: #6ea8ff; text-decoration: none; }
+    border: 1px solid; border-radius: 6px; font-size: 12px; }
+  #matches .btn-link.live { color: #7ee29a; background: #16391f; border-color: #2b6b3c; }
+  #matches .btn-link.unknown { color: #9ec2ff; background: #16305a; border-color: #2452a6; }
+  #matches .btn-link.gone { color: #e08a8a; background: #3a1c1c; border-color: #7a3535; }
+  #matches .btn-link:hover { border-color: currentColor; text-decoration: none; }
   #matches th[data-key] { cursor: pointer; user-select: none; white-space: nowrap; }
   #matches th[data-key]:hover { color: #e6e6e6; }
   #matches th .dir { color: #6ea8ff; }

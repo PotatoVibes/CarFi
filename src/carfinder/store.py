@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from . import geo
+from .linkcheck import is_search_link
 
 # Verdict ordering for ranked lists: ranked cars first, then needs-review,
 # then excluded (usually hidden). Higher total breaks ties within a verdict.
@@ -89,8 +90,28 @@ class MatchRow:
     edition_provenance: str | None = None  # verified | claimed
     edition_bonus: float = 0.0
     listing_url: str | None = None  # best http(s) link across sources
+    link_check: dict[str, Any] | None = None  # verdict on listing_url, if checked
     link_gone: bool = False  # every listing page is confirmed dead
     confirmed_days: int | None = None  # since a feed or its page vouched for it
+
+    @property
+    def link_status(self) -> str:
+        """live | gone | unknown — never checked counts as unknown. A dead car
+        stays gone even when all that's left to link to is a search page."""
+        if self.link_gone:
+            return "gone"
+        return self.link_check["status"] if self.link_check else "unknown"
+
+    @property
+    def link_note(self) -> str:
+        """Why the listing button has its color (its hover text)."""
+        if self.link_check:
+            return f"{self.link_check['reason']} — checked {self.link_check['checked_at'][:10]}"
+        if self.link_gone:
+            return "this car's own listing page is gone; this opens a search page"
+        if self.listing_url and is_search_link(self.listing_url):
+            return "opens a search page, not this car's listing, so it can't be checked"
+        return "not checked yet"
 
     @property
     def off_market(self) -> bool:
@@ -160,6 +181,14 @@ def ranked_matches(
     if not include_off_market:
         sql += f" AND (v.favorited_at IS NOT NULL OR NOT {_OFF_MARKET_SQL})"
     rows = conn.execute(sql, (model_key,)).fetchall()
+    checks = {
+        (k["vin"], k["url"]): dict(k)
+        for k in conn.execute(
+            """SELECT k.* FROM link_checks k JOIN match_results m ON m.vin = k.vin
+               WHERE m.model_key = ?""",
+            (model_key,),
+        ).fetchall()
+    }
 
     matches = [
         MatchRow(
@@ -191,6 +220,7 @@ def ranked_matches(
             edition_provenance=r["edition_provenance"],
             edition_bonus=r["edition_bonus"],
             listing_url=r["listing_url"],
+            link_check=checks.get((r["vin"], r["listing_url"])),
             link_gone=bool(r["link_gone"]),
             confirmed_days=days_since(r["confirmed_at"]),
         )

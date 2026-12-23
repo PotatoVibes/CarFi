@@ -629,7 +629,8 @@ def test_matches_rows_link_straight_to_the_listing(seeded_settings):
     c = _client(seeded_settings)
     board = c.get("/m/ct4v_blackwing").text
     assert re.search(
-        r'<a class="btn-link" href="https://dealer\.example/bw-listing" target="_blank"', board
+        r'<a class="btn-link unknown" href="https://dealer\.example/bw-listing" target="_blank"',
+        board,
     )
     # A car with no usable listing URL gets no button (and no dead href).
     other = c.get("/m/c8_stingray").text

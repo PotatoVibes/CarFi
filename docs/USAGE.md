@@ -61,7 +61,9 @@ uv run carfinder serve       # → http://127.0.0.1:8000   (Docker: already runn
   The **medal only** checkbox filters to special editions.
   Cars that look **sold** are hidden (favorites stay, badged); *show N sold / dead
   links* brings them back. **Confirmed** says how long ago a feed listed the car
-  or its page was seen up — amber past two weeks. A banner appears when no recent
+  or its page was seen up — amber past two weeks. The **View listing** button is
+  green when the page was checked and is up, blue when unknown (blocked by the
+  site or not checked yet), red when dead; hover for the reason. A banner appears when no recent
   full pass could rule out sold cars.
 - **Car detail** — every hard requirement with a ✓/✗ and a *verified / claimed /
   unknown* tag, the soft-score bars, the special edition (if any) and the

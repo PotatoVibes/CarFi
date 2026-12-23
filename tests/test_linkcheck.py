@@ -273,6 +273,35 @@ def test_real_listing_is_preferred_over_a_search_page():
     assert row.listing_url == "https://b.example/V1"
 
 
+def test_listing_button_status_and_reason():
+    def handler(request):
+        if request.url.path == "/BLOCKED":
+            return httpx.Response(403)
+        return _by_path(request)
+
+    checker, conn, _ = _checker(handler)
+    for vin in ("LIVE1", "DEAD1", "BLOCKED"):
+        _add(conn, vin, f"https://{vin.lower()}.example/{vin}")
+    _add(conn, "SEARCH", "https://www.autolist.com/bmw-m2#vin=SEARCH")
+    _add(conn, "DEAD2", "https://dead2.example/DEAD2")
+    _add(conn, "DEAD2", "https://www.autolist.com/bmw-m2#vin=DEAD2", source="marketcheck")
+    checker.check(checker.due("m"))
+    _add(conn, "LATER", "https://later.example/LATER")  # arrived since
+    rows = {m.vin: m for m in store.ranked_matches(conn, "m")}
+    assert {v: m.link_status for v, m in rows.items()} == {
+        "LIVE1": "live",
+        "DEAD1": "gone",
+        "DEAD2": "gone",  # only a search page left: still dead, not unknown
+        "BLOCKED": "unknown",
+        "SEARCH": "unknown",
+        "LATER": "unknown",
+    }
+    # Blue has several causes, so the hover text says which.
+    assert rows["BLOCKED"].link_note.startswith("site blocks automated checks")
+    assert "search page" in rows["SEARCH"].link_note
+    assert rows["LATER"].link_note == "not checked yet"
+
+
 def test_sold_favorite_stays_visible():
     _, conn, _ = _checker(_by_path)
     _add(conn, "FAV", "https://a.example/f", status="presumed_sold", fav=True)
