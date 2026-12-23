@@ -59,10 +59,17 @@ uv run carfinder serve       # → http://127.0.0.1:8000   (Docker: already runn
   GTLM C8.R, 70th Anniversary, Watkins Glen IMSA, A91-MT…) — hover either for
   what it means. A dimmed medal is a *claimed* edition: only the listing says so.
   The **medal only** checkbox filters to special editions.
+  Cars that look **sold** are hidden (favorites stay, badged); *show N sold / dead
+  links* brings them back. **Confirmed** says how long ago a feed listed the car
+  or its page was seen up — amber past two weeks. The **View listing** button is
+  green when the page was checked and is up, blue when unknown (blocked by the
+  site or not checked yet), red when dead; hover for the reason. A banner appears when no recent
+  full pass could rule out sold cars.
 - **Car detail** — every hard requirement with a ✓/✗ and a *verified / claimed /
   unknown* tag, the soft-score bars, the special edition (if any) and the
   evidence behind it, highlight badges, price history, any
-  cross-source conflicts, a **view listing ↗** link to the dealer's page, and a
+  cross-source conflicts, a **view listing ↗** link (also a button on every row
+  of the model page) to the dealer's page, and a
   link to the actual **window-sticker PDF**.
 - **Budget** — how much of each month's quota you've used.
 - **Conflicts** — where a listing disagreed with the window sticker.
@@ -86,6 +93,18 @@ Browsing needs **no API keys** — it only reads the local database.
   incremental syncs and a **Sunday** full pass. (Disable with `carfinder serve
   --no-scheduler`.) For a headless box, point Windows Task Scheduler or cron at
   `carfinder sync` instead.
+
+### How sold cars are caught
+
+- **Feeds:** a full pass marks a car *presumed sold* when every feed that lists it
+  was walked to the end without finding it — twice, or once if it had already gone
+  unseen for 14 days. If a feed couldn't be finished (quota used up, site error),
+  only the cars it could have hidden are left alone, and the finish message says
+  what was missed: **"⚠ sold check incomplete: …"**.
+- **Links:** after every sync (or on **Check links** / `carfinder check-links`),
+  each board car's listing page is opened. Gone (404), bounced to the dealer's
+  inventory, or marked sold hides the car. Many sites (CarMax, Carvana, CARFAX…)
+  block automated checks; those stay on the board as unverified. No API quota used.
 
 ### Parking a model (per-model auto-sync)
 
@@ -126,8 +145,9 @@ The design goal is that you *cannot* accidentally overspend. Still, know these:
   `BudgetGuard`). GM window stickers are free. Anthropic is capped at `$2/mo`.
 - **`sync --full` is the expensive one** — it walks every page. A C8 full pass is
   roughly **85–90 Auto.dev calls** (there are ~1,700 in-band listings). An
-  **incremental** sync stops as soon as it hits cars it already knows, so it's
-  usually just a handful of calls. **Don't loop `--full`** — once a week is the
+  **incremental** sync stops at the first page with no new cars, so it's
+  usually just a handful of calls (price drops on known cars wait for the full
+  pass). **Don't loop `--full`** — once a week is the
   intent, which is exactly what the scheduler does.
 - Every call is recorded and hard-capped. If you hit a cap mid-sync, the sync
   **stops cleanly** rather than overspending — check the **Budget** page.

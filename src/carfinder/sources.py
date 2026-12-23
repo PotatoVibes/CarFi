@@ -342,6 +342,9 @@ class MarketcheckSource:
 
     name = "marketcheck"
     enabled = True
+    # The free tier refuses to page past this many rows of any one query, so a
+    # bigger result set must be split (pipeline._sync_marketcheck_full).
+    window_rows = 500
     BASE_URL = "https://api.marketcheck.com/v2"
 
     def __init__(

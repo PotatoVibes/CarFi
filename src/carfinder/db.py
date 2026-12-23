@@ -261,6 +261,30 @@ MIGRATIONS: list[tuple[int, str]] = [
         ALTER TABLE match_results ADD COLUMN edition_bonus REAL NOT NULL DEFAULT 0;
         """,
     ),
+    (
+        14,
+        """
+        -- Is a listing link still alive? (linkcheck.py). Keyed by URL as well
+        -- as VIN: a verdict dies with its link, so a relisted car starts fresh.
+        CREATE TABLE link_checks (
+            vin        TEXT NOT NULL,
+            url        TEXT NOT NULL,
+            status     TEXT NOT NULL,             -- 'live' | 'gone' | 'unknown'
+            reason     TEXT NOT NULL,             -- shown in the UI
+            checked_at TEXT NOT NULL,
+            PRIMARY KEY (vin, url)
+        );
+
+        -- One row per full pass: could it tell which cars had sold? `gaps`
+        -- lists the feeds/years it couldn't finish ('' = complete).
+        CREATE TABLE sold_checks (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            model_key  TEXT NOT NULL,
+            checked_at TEXT NOT NULL,
+            gaps       TEXT NOT NULL DEFAULT ''
+        );
+        """,
+    ),
 ]
 
 LATEST_VERSION = MIGRATIONS[-1][0] if MIGRATIONS else 0

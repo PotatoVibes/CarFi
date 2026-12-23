@@ -4,27 +4,29 @@
 {% block content %}
 {% if flash %}<p class="flash">{{ flash }}</p>{% endif %}
 <h1>{{ name }}</h1>
-<p style="display:flex; gap:10px; align-items:center; flex-wrap:wrap">
+{# A div, not a p: a <form> implicitly closes a <p>, which broke the row. #}
+<div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin:14px 0">
   <span class="badge ranked">{{ counts.ranked }} ranked</span>
   <span class="badge needs_review">{{ counts.needs_review }} needs review</span>
   {% if not auto_sync %}
     <span class="badge unknown"
           title="Global buttons and scheduled jobs skip this model — it updates only from the buttons on this page">⏸ auto-sync off</span>
   {% endif %}
-  {% if show_excluded %}
-    <a href="/m/{{ model_key }}">hide excluded</a>
-  {% else %}
-    <a href="/m/{{ model_key }}?show_excluded=true">show {{ counts.excluded }} excluded</a>
-  {% endif %}
-  {% if counts.dismissed %}
-    ·
-    {% if show_dismissed %}
-      <a href="/m/{{ model_key }}">hide dismissed</a>
-    {% else %}
-      <a href="/m/{{ model_key }}?show_dismissed=true">show {{ counts.dismissed }} dismissed</a>
-    {% endif %}
-  {% endif %}
-  <span style="margin-left:auto; display:inline-flex; gap:8px">
+  {# Each toggle keeps the other two, so they combine. #}
+  {% macro toggle(param, on, count, label) %}
+    {%- set flags = {"show_excluded": show_excluded, "show_sold": show_sold,
+                     "show_dismissed": show_dismissed} -%}
+    {%- set ns = namespace(q=[]) -%}
+    {%- for k, v in flags.items() if (v if k != param else not on) -%}
+      {%- set ns.q = ns.q + [k ~ "=true"] -%}
+    {%- endfor -%}
+    <a href="/m/{{ model_key }}{{ "?" ~ ns.q | join("&") if ns.q }}">
+      {{- "hide" if on else "show " ~ count }} {{ label }}</a>
+  {%- endmacro %}
+  {{ toggle("show_excluded", show_excluded, counts.excluded, "excluded") }}
+  {% if counts.off_market or show_sold %}· {{ toggle("show_sold", show_sold, counts.off_market, "sold / dead links") }}{% endif %}
+  {% if counts.dismissed or show_dismissed %}· {{ toggle("show_dismissed", show_dismissed, counts.dismissed, "dismissed") }}{% endif %}
+  <span style="margin-left:auto; display:inline-flex; flex-wrap:wrap; gap:8px">
     <form method="post" action="/sync?model={{ model_key }}" data-job style="margin:0"
           title="Incremental sync of {{ name }} only — walks newest listings until it hits known ones">
       <button type="submit" class="secondary">⟳ Sync this model</button>
@@ -32,6 +34,10 @@
     <form method="post" action="/sync/full?model={{ model_key }}" data-job style="margin:0"
           title="Full pass of {{ name }} only — every page, price drops + sold detection (more API calls)">
       <button type="submit" class="secondary">Full pass</button>
+    </form>
+    <form method="post" action="/links?model={{ model_key }}" data-job style="margin:0"
+          title="Open each listing page that's due a look and hide cars whose page is gone. Uses no Auto.dev quota; also runs after every sync.">
+      <button type="submit" class="secondary">Check links</button>
     </form>
     <form method="post" action="/rescore?model={{ model_key }}" data-job style="margin:0"
           title="Re-rank {{ name }} cars only against the current profile — cached data, ~zero API calls. Much faster than the all-models rescore on the home page.">
@@ -45,7 +51,15 @@
       <button type="submit" class="secondary">{{ "⏸ Pause auto-sync" if auto_sync else "▶ Resume auto-sync" }}</button>
     </form>
   </span>
-</p>
+</div>
+
+{% if sold_check.overdue %}
+<p class="flash">⚠ {% if sold_check.days is none %}No full pass has finished a sold-car check yet
+  {%- else %}The last complete sold-car check was {{ sold_check.days }} days ago{% endif %}, so some of
+  these may be gone.
+  {% if sold_check.gaps %}The latest pass couldn't cover: {{ sold_check.gaps }}.{% endif %}
+  Trust the Confirmed column.</p>
+{% endif %}
 
 <p style="display:flex; gap:10px; flex-wrap:wrap; align-items:center">
   <input id="q" type="search" placeholder="filter — color, year, VIN…"
@@ -58,9 +72,6 @@
     <option value="needs_review">needs review</option>
     {% if show_excluded %}<option value="excluded">excluded</option>{% endif %}
   </select>
-  <label class="muted" style="user-select:none">
-    <input id="hide-sold" type="checkbox"> hide sold
-  </label>
   <label class="muted" style="user-select:none">
     <input id="fav-only" type="checkbox"> ♥ only
   </label>
@@ -81,6 +92,7 @@
       <th data-key="price" data-num>Price</th>
       <th data-key="bonus" data-num>Bonus</th>
       <th data-key="dist" data-num>Location</th>
+      <th data-key="confirmed" data-num title="days since a feed listed this car or its listing page was seen up">Confirmed</th>
       <th data-key="sticker">Sticker</th>
       <th data-key="vin">VIN</th>
       <th></th>
@@ -95,13 +107,15 @@
         data-price="{{ r.price if r.price is not none else -1 }}" data-bonus="{{ r.highlight_bonus }}"
         data-sticker="{{ r.sticker_status or '' }}" data-status="{{ r.status }}" data-vin="{{ r.vin }}"
         data-fav="{{ '1' if r.favorited else '' }}" data-edition="{{ (r.edition or '')|lower }}"
+        data-confirmed="{{ r.confirmed_days if r.confirmed_days is not none else 99999 }}"
         data-dist="{{ r.distance_mi if r.distance_mi is not none else 99999 }}">
       <td class="score">{{ "%.0f"|format(r.total) }}{% if r.vin in unicorn_vins
           %} <span title="unicorn — clears every hard requirement in a preferred color, within mileage, loaded with options">🦄</span>{% endif %}{% if r.edition
           %} {{ edition_icon(r.edition, r.edition_provenance, r.edition_bonus) }}{% endif %}</td>
       <td><span class="badge {{ r.verdict }}">{{ r.verdict.replace("_"," ") }}</span>
           {% if r.is_new %}<span class="badge new">new</span>{% endif %}
-          {% if r.status == "presumed_sold" %}<span class="badge sold">sold</span>{% endif %}
+          {% if r.status == "presumed_sold" %}<span class="badge sold">sold</span>
+          {% elif r.link_gone %}<span class="badge sold" title="the listing page is gone or marked sold">link dead</span>{% endif %}
           {% if r.dismissed %}<span class="badge unknown">dismissed</span>{% endif %}</td>
       <td>{{ r.year or "?" }}</td>
       <td><span class="chip" style="background: {{ resolved_chip_hex(r.color_family, model_key, r.color) }}"></span>
@@ -114,12 +128,18 @@
           {% if r.distance_mi is not none %}<span class="muted" style="font-size:12px">
             · {{ "{:,}".format(r.distance_mi) }} mi</span>{% endif %}
           {% else %}<span class="muted">—</span>{% endif %}</td>
+      <td style="white-space:nowrap">{% if r.confirmed_days is none %}<span class="muted">—</span>
+          {% elif r.stale %}<span class="badge needs_review" title="nothing has vouched for this car in over two weeks">{{ r.confirmed_days }}d ago</span>
+          {% else %}{{ "today" if r.confirmed_days == 0 else r.confirmed_days ~ "d ago" }}{% endif %}</td>
       <td>{% if r.sticker_status == "found" %}<span class="badge verified">✓</span>
           {% else %}<span class="muted">{{ r.sticker_status or "—" }}</span>{% endif %}</td>
       <td><a class="muted" style="font-size:12px; font-family:ui-monospace, monospace"
              href="https://www.google.com/search?q={{ r.vin }}" target="_blank" rel="noopener"
              title="search this VIN on Google">{{ r.vin }}</a></td>
-      <td><a href="/v/{{ r.vin }}">detail →</a></td>
+      <td style="white-space:nowrap">
+        {% if r.listing_url %}<a class="btn-link {{ r.link_status }}" href="{{ r.listing_url }}" target="_blank" rel="noopener noreferrer"
+           title="{{ {'live': 'Confirmed', 'gone': 'Dead link', 'unknown': 'Unknown'}[r.link_status] }}: {{ r.link_note }}">View listing ↗</a>{% endif %}
+        <a href="/v/{{ r.vin }}">detail →</a></td>
       <td style="white-space:nowrap">
         {% set back = request.url.path ~ ("?" ~ request.url.query if request.url.query else "") %}
         <form method="post" action="/favorite/{{ r.vin }}?next={{ back | urlencode }}"
@@ -136,12 +156,19 @@
       </td>
     </tr>
   {% else %}
-    <tr><td colspan="12" class="muted">No matches yet.</td></tr>
+    <tr><td colspan="13" class="muted">No matches yet.</td></tr>
   {% endfor %}
   </tbody>
 </table>
 
 <style>
+  main { max-width: 1320px; }  /* the table needs more than the default column */
+  #matches .btn-link { display: inline-block; padding: 2px 9px; margin-right: 8px;
+    border: 1px solid; border-radius: 6px; font-size: 12px; }
+  #matches .btn-link.live { color: #7ee29a; background: #16391f; border-color: #2b6b3c; }
+  #matches .btn-link.unknown { color: #9ec2ff; background: #16305a; border-color: #2452a6; }
+  #matches .btn-link.gone { color: #e08a8a; background: #3a1c1c; border-color: #7a3535; }
+  #matches .btn-link:hover { border-color: currentColor; text-decoration: none; }
   #matches th[data-key] { cursor: pointer; user-select: none; white-space: nowrap; }
   #matches th[data-key]:hover { color: #e6e6e6; }
   #matches th .dir { color: #6ea8ff; }
@@ -153,7 +180,6 @@
     if (!rows.length) return;
     const q = document.getElementById("q");
     const verdictSel = document.getElementById("verdict-filter");
-    const hideSold = document.getElementById("hide-sold");
     const favOnly = document.getElementById("fav-only");
     const editionOnly = document.getElementById("edition-only");
     const count = document.getElementById("row-count");
@@ -170,7 +196,6 @@
           tr.dataset.edition).toLowerCase();
         let ok = !needle || hay.includes(needle);
         if (ok && verdict) ok = tr.dataset.verdict === verdict;
-        if (ok && hideSold.checked) ok = tr.dataset.status !== "presumed_sold";
         if (ok && favOnly.checked) ok = tr.dataset.fav === "1";
         if (ok && editionOnly.checked) ok = tr.dataset.edition !== "";
         tr.hidden = !ok;
@@ -181,7 +206,6 @@
     }
     q.addEventListener("input", applyFilter);
     verdictSel.addEventListener("change", applyFilter);
-    hideSold.addEventListener("change", applyFilter);
     favOnly.addEventListener("change", applyFilter);
     editionOnly.addEventListener("change", applyFilter);
     applyFilter();
@@ -190,9 +214,9 @@
     document.querySelectorAll("#matches th[data-key]").forEach(function (th) {
       th.addEventListener("click", function () {
         const key = th.dataset.key;
-        // First click: descending, except distance (nearest first is what
-        // you want when scanning for a drivable car).
-        asc = sortKey === key ? !asc : key === "dist";
+        // First click: descending, except distance and confirmed (nearest /
+        // freshest first is what you want when scanning).
+        asc = sortKey === key ? !asc : key === "dist" || key === "confirmed";
         sortKey = key;
         const num = th.hasAttribute("data-num");
         rows.sort(function (a, b) {

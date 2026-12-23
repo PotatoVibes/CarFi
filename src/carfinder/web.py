@@ -86,10 +86,20 @@ def _summarize_sync(results: dict[str, PipelineStats]) -> str:
         parts.append(f"{fetched} sticker fetches")
     if sold:
         parts.append(f"{sold} presumed sold")
-    if any(s.sync.truncated for s in results.values()):
+    dead = sum(s.links_gone for s in results.values())
+    if dead:
+        parts.append(f"{dead} dead links")
+    if any(s.sync.budget_exhausted for s in results.values()):
+        parts.append("⚠ Auto.dev monthly budget used up — results incomplete")
+    elif any(s.sync.truncated for s in results.values()):
         parts.append("⚠ page ceiling hit — results incomplete")
     if any(s.mc_failed for s in results.values()):
-        parts.append("⚠ marketcheck partial — delist skipped")
+        parts.append("⚠ marketcheck partial")
+    uncovered = [
+        f"{key} ({', '.join(s.sync.uncovered)})" for key, s in results.items() if s.sync.uncovered
+    ]
+    if uncovered:
+        parts.append("⚠ sold check incomplete: " + "; ".join(uncovered))
     return " · ".join(parts)
 
 
@@ -98,6 +108,12 @@ def _summarize_rescore(results: dict[str, PipelineStats]) -> str:
     ranked = sum(s.ranked for s in results.values())
     review = sum(s.needs_review for s in results.values())
     return f"re-scored {scored} cars ({ranked} ranked, {review} need review)"
+
+
+def _summarize_links(results: dict[str, PipelineStats]) -> str:
+    checked = sum(s.links_checked for s in results.values())
+    dead = sum(s.links_gone for s in results.values())
+    return f"{checked} listing links checked, {dead} dead" if checked else "no links due a check"
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -223,6 +239,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         model_key: str,
         show_excluded: bool = False,
         show_dismissed: bool = False,
+        show_sold: bool = False,
         flash: str | None = None,
     ):
         profile = app.state.profiles_by_key.get(model_key)
@@ -237,8 +254,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 since=since,
                 include_dismissed=show_dismissed,
                 home_zip=settings.home_zip,
+                include_off_market=show_sold,
             )
             counts = store.match_counts(c, model_key)
+            sold_check = store.sold_check_status(c, model_key)
             unicorn_vins = _unicorn_vins(c, model_key, profile)
         finally:
             c.close()
@@ -252,6 +271,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "counts": counts,
                 "show_excluded": show_excluded,
                 "show_dismissed": show_dismissed,
+                "show_sold": show_sold,
+                "sold_check": sold_check,
                 "chip_hex": colors.chip_hex,
                 "resolved_chip_hex": colors.resolved_chip_hex,
                 "unicorn_vins": unicorn_vins,
@@ -783,6 +804,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not _start_job("refresh", work):
             return _flash_redirect("A job is already running — wait for it to finish.")
         return RedirectResponse(f"/v/{vin}", status_code=303)
+
+    @app.post("/links")
+    def check_links(model: str | None = None):
+        """Open the board's listing pages and hide cars whose page is gone."""
+        if model is not None and model not in app.state.profiles_by_key:
+            return _flash_redirect(f"Unknown model {model!r}.")
+
+        def work(progress):
+            from .runner import run_link_check
+
+            c = bootstrap(settings.db_path)
+            try:
+                results = run_link_check(
+                    c,
+                    settings,
+                    datetime.now(UTC).year,
+                    config_dir=settings.config_dir,
+                    progress=progress,
+                    only_model=model,
+                )
+            finally:
+                c.close()
+            return _summarize_links(results)
+
+        if not _start_job(f"link check {model}" if model else "link check", work):
+            return _flash_redirect("A job is already running — wait for it to finish.")
+        return RedirectResponse(f"/m/{model}" if model else "/", status_code=303)
 
     @app.post("/rescore")
     def rescore_now(model: str | None = None):

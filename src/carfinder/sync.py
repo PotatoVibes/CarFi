@@ -1,12 +1,16 @@
 """Incremental + full-pass listing sync.
 
-Incremental (frequent): walk createdAt.desc pages and stop as soon as a full
-page contains only already-known VINs at unchanged prices — everything below
-is older and already ingested. Catches new listings cheaply.
+Incremental (frequent): walk createdAt.desc pages and stop at the first page
+with no NEW VINs. Price changes deliberately don't keep the walk going: live
+data shows them on 50-85% of every deep page, so waiting for an "unchanged"
+page walked the whole market (60-78 calls), burned the monthly quota, and left
+none for the full pass that detects sold cars.
 
 Full pass (weekly): walk every page to catch price drops on existing listings
-and to detect delistings — a VIN absent across two consecutive full passes is
-marked presumed_sold.
+and to detect delistings — a VIN absent across two consecutive full passes, or
+absent from one after going unseen for STALE_AFTER_DAYS, is marked
+presumed_sold. Absence only counts where the feeds were actually walked to the
+end (see SyncEngine.detect_delist).
 """
 
 from __future__ import annotations
@@ -15,11 +19,12 @@ import logging
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import httpx
 
+from .budget import BudgetExceeded
 from .sources import ListingRow, ListingSource
 
 log = logging.getLogger("carfinder.sync")
@@ -29,6 +34,11 @@ log = logging.getLogger("carfinder.sync")
 # C8 market. (The old default of 50 silently capped results at exactly 1,000.)
 # BudgetGuard remains the real spend protection.
 MAX_PAGES_DEFAULT = 150
+
+# A car missing from ONE complete full pass could be a feed hiccup, so it takes
+# two — unless nothing has seen it for this long, in which case the first miss
+# is confirmation enough. Matters when full passes run less than weekly.
+STALE_AFTER_DAYS = 14
 
 
 def _iso(dt: datetime) -> str:
@@ -48,6 +58,16 @@ class SyncStats:
     # hit, or a mid-walk HTTP failure) — results are incomplete, not the full
     # market. Surfaced in the UI so a silent cap can't masquerade as coverage.
     truncated: bool = False
+    # True when the query matches more rows than the source will ever page
+    # through (source.window_rows). Only page 1 was fetched; the caller should
+    # split the query and walk the pieces.
+    window_exceeded: bool = False
+    window_prices: list[float] = field(default_factory=list)  # page-1 sample
+    # True when BudgetGuard's monthly cap ended the walk (implies truncated).
+    budget_exhausted: bool = False
+    # Cars the full pass could not rule on, because a feed that lists them
+    # wasn't walked to the end. Human-readable, e.g. "marketcheck 2023".
+    uncovered: list[str] = field(default_factory=list)
     seen_vins: list[str] = field(default_factory=list)
     # VINs that are new or had a price change this run — the pipeline only needs
     # to (re)fetch stickers and (re)score these, not every seen VIN.
@@ -204,33 +224,67 @@ class SyncEngine:
 
     # -- delist detection (full pass only) -----------------------------------
 
-    def detect_delist(self, model_key: str, seen: set[str]) -> list[str]:
-        """Mark actives missing from `seen` (2 misses -> presumed_sold).
+    def detect_delist(
+        self,
+        model_key: str,
+        seen: set[str],
+        covered: dict[str, set[int] | None] | None = None,
+    ) -> list[str]:
+        """Mark actives missing from `seen` as presumed_sold (see module doc).
 
         Callable standalone so a segmented full pass (one walk per model
         year) can run it once on the UNION of everything seen — running it
         per segment would wrongly count every other year's cars as missing.
+
+        `covered` says where absence is evidence: {source: model years walked
+        to the end}, None meaning every year. A car is judged only if EVERY
+        configured feed that has ever listed it was fully walked for its year,
+        so one incomplete segment protects just the cars it could have hidden
+        instead of vetoing the whole model. Omit `covered` for "all complete".
+
+        Cars no feed has ever listed (VINs tracked by hand) are never judged:
+        their absence from the feeds says nothing.
         """
-        sold = self._detect_delist(model_key, seen)
+        sold = self._detect_delist(model_key, seen, covered)
         self._conn.commit()
         return sold
 
-    def _detect_delist(self, model_key: str, seen: set[str]) -> list[str]:
+    def _detect_delist(
+        self,
+        model_key: str,
+        seen: set[str],
+        covered: dict[str, set[int] | None] | None = None,
+    ) -> list[str]:
         active = self._conn.execute(
-            "SELECT vin, missing_passes FROM vehicles WHERE model_key=? AND status='active'",
+            """SELECT v.vin, v.year, v.missing_passes, v.last_seen,
+                      (SELECT GROUP_CONCAT(l.source) FROM listings l
+                       WHERE l.vin = v.vin AND l.source != 'manual') AS feeds
+               FROM vehicles v WHERE v.model_key=? AND v.status='active'""",
             (model_key,),
         ).fetchall()
+        stale_before = _iso(self._now() - timedelta(days=STALE_AFTER_DAYS))
         sold: list[str] = []
         for r in active:
             if r["vin"] in seen:
                 continue  # already reset in _upsert_vehicle
+            feeds = set((r["feeds"] or "").split(",")) - {""}
+            if covered is not None:
+                feeds &= covered.keys()  # a feed no longer configured can't testify
+                if not all(
+                    covered[f] is None or r["year"] in covered[f]  # type: ignore[operator]
+                    for f in feeds
+                ):
+                    continue
+            if not feeds:
+                continue
             passes = r["missing_passes"] + 1
-            status = "presumed_sold" if passes >= 2 else "active"
+            gone = passes >= 2 or r["last_seen"] < stale_before
+            status = "presumed_sold" if gone else "active"
             self._conn.execute(
                 "UPDATE vehicles SET missing_passes=?, status=? WHERE vin=?",
                 (passes, status, r["vin"]),
             )
-            if status == "presumed_sold":
+            if gone:
                 sold.append(r["vin"])
         return sold
 
@@ -272,6 +326,13 @@ class SyncEngine:
                 )
             try:
                 result = self._source.search_page(params, page=page, sort=sort, run_id=run_id)
+            except BudgetExceeded as exc:
+                # Not an error: keep what was ingested and let the caller carry
+                # on (score it, judge whatever WAS covered). Raising here used
+                # to abandon the run with its new cars never scored.
+                stats.truncated = stats.budget_exhausted = True
+                log.warning("%s sync stopped at page %d: %s", model_key, page, exc)
+                break
             except httpx.HTTPStatusError:
                 if page == 1:
                     raise  # a dead first page is a real failure (bad key, etc.)
@@ -284,7 +345,7 @@ class SyncEngine:
             if not result.rows:
                 break
 
-            page_all_known_unchanged = True
+            page_has_new = False
             for row in result.rows:
                 if not row.vin:
                     continue
@@ -293,15 +354,21 @@ class SyncEngine:
                 if status == "new":
                     stats.new_vins += 1
                     stats.new_or_changed.append(row.vin)
-                    page_all_known_unchanged = False
+                    page_has_new = True
                 elif status == "price_change":
                     stats.price_changes += 1
                     stats.updated_vins += 1
                     stats.new_or_changed.append(row.vin)
-                    page_all_known_unchanged = False
 
-            if mode == "incremental" and page_all_known_unchanged:
+            if mode == "incremental" and not page_has_new:
                 stats.stopped_early = True
+                break
+            window = getattr(self._source, "window_rows", None)
+            if mode == "full" and window and result.total is not None and result.total > window:
+                # Paging on would be refused at the window's edge. Stop now,
+                # before spending those calls, and let the caller split.
+                stats.truncated = stats.window_exceeded = True
+                stats.window_prices = [r.price for r in result.rows if r.price is not None]
                 break
             if not result.has_next:
                 break

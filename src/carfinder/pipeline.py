@@ -13,6 +13,7 @@ import json
 import logging
 import re
 import sqlite3
+import statistics
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -30,6 +31,7 @@ from .buildsheet import FOUND as SHEET_FOUND
 from .buildsheet import BuildSheet, BuildSheetFetcher
 from .buildsheet import vehicle_kwargs as sheet_vehicle_kwargs
 from .config import Settings
+from .linkcheck import GONE, LinkChecker
 from .models import Profile, Provenance, Vehicle
 from .notify import Notifier
 from .partsdeal import PartsDealFetcher
@@ -42,6 +44,9 @@ from .stickers import FOUND, StickerFetcher
 from .sync import MAX_PAGES_DEFAULT, SyncEngine, SyncStats
 
 log = logging.getLogger("carfinder.pipeline")
+
+# How many times an oversized Marketcheck query may be halved (500 rows * 2^3).
+_MAX_SPLIT_DEPTH = 3
 
 
 def _eta(start: float, done: int, total: int) -> str:
@@ -71,10 +76,12 @@ class PipelineStats:
     ai_cost_usd: float = 0.0
     ai_budget_exhausted: bool = False
     notified: int = 0
+    links_checked: int = 0  # listing pages judged this run
+    links_gone: int = 0
     # Marketcheck secondary-source walk (full passes only). None when the
     # source isn't configured or the run was incremental.
     mc_sync: SyncStats | None = None
-    mc_failed: bool = False  # a Marketcheck segment died — delist was skipped
+    mc_failed: bool = False  # a Marketcheck segment died — its cars go unjudged
 
 
 class Pipeline:
@@ -93,9 +100,11 @@ class Pipeline:
         max_buildsheets_per_run: int = 100,
         secondary_source: ListingSource | None = None,
         partsdeal_fetchers: dict[str, PartsDealFetcher] | None = None,
+        link_checker: LinkChecker | None = None,
     ):
         self._conn = conn
         self._fetcher = fetcher
+        self._link_checker = link_checker
         self._buildsheet = buildsheet_fetcher
         self._max_buildsheets = max_buildsheets_per_run
         # make -> PartsDealFetcher for non-GM catalog decodes (CLAIMED-only
@@ -172,14 +181,7 @@ class Pipeline:
             # 2,000 results per query (observed live: page 101 refused). Walk
             # each model year separately — every year fits the window. Delist
             # runs inside, on the union of everything EITHER feed saw.
-            sync_stats = self._sync_full_segmented(
-                params,
-                profile,
-                run_id,
-                progress,
-                extra_seen=set(mc_stats.seen_vins) if mc_stats is not None else set(),
-                extra_truncated=mc_failed or bool(mc_stats is not None and mc_stats.truncated),
-            )
+            sync_stats = self._sync_full_segmented(params, profile, run_id, progress, mc_stats)
         else:
             # Incremental stops at the first known page, far inside any
             # window — a single newest-first walk is correct and cheapest.
@@ -209,6 +211,28 @@ class Pipeline:
                 "listing data only and will fetch next run",
                 self._max_stickers,
             )
+        # After scoring, so newly ranked cars are checked in the same run.
+        if self._link_checker is not None:
+            self._check_links(
+                self._link_checker.due(profile.model_key), sync_stats.run_id, stats, progress
+            )
+        return stats
+
+    def _check_links(self, links, run_id, stats: PipelineStats, progress) -> None:
+        if not links:
+            return
+        counts = self._link_checker.check(links, run_id=run_id, progress=progress)
+        stats.links_checked += sum(counts.values())
+        stats.links_gone += counts[GONE]
+
+    def check_links(
+        self, profile: Profile, progress: Callable[[str], None] | None = None
+    ) -> PipelineStats:
+        """Open the board's listing pages that are due a look — no feed calls."""
+        run_id = f"links-{uuid4().hex[:8]}"
+        stats = PipelineStats(sync=SyncStats(run_id=run_id, mode="links"))
+        if self._link_checker is not None:
+            self._check_links(self._link_checker.due(profile.model_key), run_id, stats, progress)
         return stats
 
     def rescore(
@@ -277,6 +301,11 @@ class Pipeline:
             self._conn.commit()
             fetched = "no active listing — marked presumed sold"
 
+        if self._link_checker is not None:
+            links = self._link_checker.links_for(vin)
+            counts = self._link_checker.check(links, run_id=run_id, progress=progress)
+            if links and counts[GONE] == len(links):
+                fetched += " · listing page is gone"
         verdict = self._score_one(vin, profile, run_id, progress)
         return f"{vin}: {fetched} · {verdict}"
 
@@ -317,78 +346,88 @@ class Pipeline:
         profile,
         run_id,
         progress,
-        extra_seen: set[str] | None = None,
-        extra_truncated: bool = False,
+        mc_stats: SyncStats | None = None,
     ) -> SyncStats:
         """One full walk per model year, merged; delist runs once on the union.
 
         Per-segment delisting would wrongly count every other year's cars as
         missing, and a truncated walk can't distinguish 'sold' from 'beyond
-        the provider's window' — so delist is skipped entirely on truncation.
-        `extra_seen`/`extra_truncated` fold in a secondary source's walk: a car
-        only Marketcheck still lists is not missing, and an incomplete
-        Marketcheck walk poisons absence-evidence exactly like a truncated
-        primary walk does.
+        the provider's window' — so each feed reports which years it walked to
+        the end, and a car is judged only on years its feeds completed.
+        `mc_stats` folds in the secondary walk: a car only Marketcheck still
+        lists is not missing, and vice versa.
         """
-        extra_seen = extra_seen or set()
         years = _segment_years(params.get("vehicle.year"))
-        if not years:  # no year range to slice on — single walk as before
-            merged = self._engine.sync(
-                params,
+        base = run_id or uuid4().hex
+        merged = SyncStats(run_id=base, mode="full")
+        complete: set[int | None] = set()
+        for year in years or [None]:
+            seg = self._engine.sync(
+                params if year is None else {**params, "vehicle.year": f"{year}-{year}"},
                 profile.model_key,
                 mode="full",
-                run_id=run_id,
-                progress=progress,
+                run_id=base if year is None else f"{base}-y{year}",
+                progress=(
+                    (lambda msg, y=year: progress(f"{y}: {msg}"))
+                    if progress and year is not None
+                    else progress
+                ),
                 delist=False,
             )
-        else:
-            base = run_id or uuid4().hex
-            merged = SyncStats(run_id=base, mode="full")
-            for year in years:
-                seg = self._engine.sync(
-                    {**params, "vehicle.year": f"{year}-{year}"},
-                    profile.model_key,
-                    mode="full",
-                    run_id=f"{base}-y{year}",
-                    progress=(lambda msg, y=year: progress(f"{y}: {msg}")) if progress else None,
-                    delist=False,
-                )
-                merged.pages_fetched += seg.pages_fetched
-                merged.new_vins += seg.new_vins
-                merged.updated_vins += seg.updated_vins
-                merged.price_changes += seg.price_changes
-                merged.new_or_changed.extend(seg.new_or_changed)
-                merged.seen_vins.extend(seg.seen_vins)
-                merged.truncated |= seg.truncated
+            _merge_segment(merged, seg)
+            if not seg.truncated:
+                complete.add(year)
+            if seg.budget_exhausted:
+                break  # every later segment would be refused too
+        merged.uncovered = _uncovered("autodev", years, complete)
 
-        if merged.truncated or extra_truncated:
+        covered: dict[str, set[int] | None] = {
+            self._source.name: _coverage(years, complete),
+        }
+        seen = set(merged.seen_vins)
+        if self._mc_engine is not None:
+            # No usable Marketcheck walk at all -> it covers nothing.
+            covered["marketcheck"] = set() if mc_stats is None else self._mc_coverage
+            if mc_stats is not None:
+                seen |= set(mc_stats.seen_vins)
+                merged.uncovered += mc_stats.uncovered
+        if merged.uncovered:
             log.warning(
-                "%s full pass truncated — skipping delist detection (absence is "
-                "not evidence of a sale when the walk was incomplete)",
+                "%s full pass incomplete (%s) — cars those walks could have hidden "
+                "are not judged sold",
                 profile.model_key,
+                ", ".join(merged.uncovered),
             )
-        else:
-            merged.presumed_sold = self._engine.detect_delist(
-                profile.model_key, set(merged.seen_vins) | extra_seen
-            )
+        merged.presumed_sold = self._engine.detect_delist(profile.model_key, seen, covered)
+        self._conn.execute(
+            "INSERT INTO sold_checks (model_key, checked_at, gaps) VALUES (?,?,?)",
+            (
+                profile.model_key,
+                self._now().strftime("%Y-%m-%dT%H:%M:%SZ"),
+                ", ".join(merged.uncovered),
+            ),
+        )
+        self._conn.commit()
         return merged
 
     def _sync_marketcheck_full(self, profile, run_id, progress) -> tuple[SyncStats | None, bool]:
         """Walk Marketcheck for a full pass: one segment per model year, plus
         a no-price sweep.
 
-        Year segmentation keeps every query under the free tier's 500-row
-        window (single `year` values — the ranged `year_range` param stays in
-        the incremental path where walks are shallow). The sweep re-runs the
+        The free tier refuses to page past 500 rows of one query. Year
+        segments usually fit (single `year` values — the ranged `year_range`
+        param stays in the incremental path where walks are shallow); one that
+        doesn't is split by price until its pieces do. The sweep re-runs the
         query with has_price=false and no price bound: `price_range` silently
         excludes "call for price" listings (documented), and an unpriced car
         can still be a unicorn — the scorer treats unknown price neutrally.
 
         Segments are isolated: a dead one (HTTP failure past retries) is
         logged and skipped so the secondary source can never sink the run; any
-        failure flags `failed` so the caller skips delisting. Returns
-        (stats-or-None, failed).
+        failure flags `failed`. Which years were walked to the end is left in
+        self._mc_coverage for the delist step. Returns (stats-or-None, failed).
         """
+        self._mc_coverage: set[int] | None = set()
         if self._mc_engine is None:
             return None, False
         try:
@@ -400,8 +439,12 @@ class Pipeline:
         merged = SyncStats(run_id=base, mode="full")
         failed = False
 
-        def walk(seg_params: dict, seg_run_id: str, label: str) -> None:
+        def walk(seg_params: dict, seg_run_id: str, label: str, depth: int = 0) -> bool:
+            """Walk one query, splitting it if it overflows the window.
+            True when every row it matches was seen."""
             nonlocal failed
+            if merged.budget_exhausted:
+                return False
             try:
                 seg = self._mc_engine.sync(
                     seg_params,
@@ -413,45 +456,63 @@ class Pipeline:
                     else None,
                     delist=False,
                 )
-            except BudgetExceeded as exc:
-                log.warning("marketcheck budget exhausted — walk abandoned: %s", exc)
-                failed = True
-                raise
             except httpx.HTTPError as exc:
                 # Scrub: Marketcheck carries the api key as a query param, so
                 # httpx error strings can embed it in the URL.
                 log.warning("%s segment failed: %s", label, scrub_api_key(str(exc)))
                 failed = True
-                return
-            merged.pages_fetched += seg.pages_fetched
-            merged.new_vins += seg.new_vins
-            merged.updated_vins += seg.updated_vins
-            merged.price_changes += seg.price_changes
-            merged.new_or_changed.extend(seg.new_or_changed)
-            merged.seen_vins.extend(seg.seen_vins)
-            merged.truncated |= seg.truncated
+                return False
+            _merge_segment(merged, seg, truncated=not seg.window_exceeded)
+            if seg.budget_exhausted:
+                failed = True
+                return False
+            if not seg.window_exceeded:
+                return not seg.truncated
+            # The depth cap is a quota backstop: were the API to ignore the
+            # split filter, every piece would overflow again, exponentially.
+            # Re-cuts alternate to the plain midpoint, in case the page-1
+            # price sample was lopsided.
+            pieces = (
+                _split_marketcheck_query(seg_params, [] if depth % 2 else seg.window_prices)
+                if depth < _MAX_SPLIT_DEPTH
+                else []
+            )
+            if not pieces:
+                merged.truncated = True
+                log.warning("%s has more rows than the window and can't be split", label)
+                return False
+            # A list, not a generator: walk every piece even after one fails.
+            return all(
+                [
+                    walk(q, f"{seg_run_id}{chr(97 + i)}", f"{label}{chr(97 + i)}", depth + 1)
+                    for i, q in enumerate(pieces)
+                ]
+            )
 
         years = _segment_years(params.get("year_range"))
-        try:
-            for year in years or [None]:
-                if year is None:
-                    seg_params, seg_id, label = params, base, "marketcheck"
-                else:
-                    # Single-year `year` param per segment; drop the range key.
-                    seg_params = {k: v for k, v in params.items() if k != "year_range"}
-                    seg_params["year"] = str(year)
-                    seg_id, label = f"{base}-y{year}", f"marketcheck {year}"
-                walk(seg_params, seg_id, label)
+        complete: set[int | None] = set()
+        for year in years or [None]:
+            if year is None:
+                seg_params, seg_id, label = params, base, "marketcheck"
+            else:
+                # Single-year `year` param per segment; drop the range key.
+                seg_params = {k: v for k, v in params.items() if k != "year_range"}
+                seg_params["year"] = str(year)
+                seg_id, label = f"{base}-y{year}", f"marketcheck {year}"
+            if walk(seg_params, seg_id, label):
+                complete.add(year)
 
-            # No-price sweep: same filter minus the price bound. Only worth a
-            # call when a price bound exists (otherwise the walk above already
-            # covered unpriced cars).
-            if "price_range" in params:
-                sweep = {k: v for k, v in params.items() if k != "price_range"}
-                sweep["has_price"] = "false"
-                walk(sweep, f"{base}-noprice", "marketcheck no-price")
-        except BudgetExceeded:
-            pass  # already logged; keep whatever was ingested before the cap
+        # No-price sweep: same filter minus the price bound. Only worth a
+        # call when a price bound exists (otherwise the walk above already
+        # covered unpriced cars). It spans every year, so if it's incomplete
+        # any missing car might just have lost its price: nothing is covered.
+        if "price_range" in params:
+            sweep = {k: v for k, v in params.items() if k != "price_range"}
+            sweep["has_price"] = "false"
+            if not walk(sweep, f"{base}-noprice", "marketcheck no-price"):
+                complete.clear()
+        self._mc_coverage = _coverage(years, complete)
+        merged.uncovered = _uncovered("marketcheck", years, complete)
 
         if not failed and not merged.seen_vins:
             log.warning(
@@ -487,10 +548,10 @@ class Pipeline:
                 delist=False,
                 max_pages=max_pages,
             )
-        except (BudgetExceeded, httpx.HTTPError) as exc:
+        except httpx.HTTPError as exc:
             log.warning("marketcheck incremental failed: %s", scrub_api_key(str(exc)))
             return None, True
-        return stats, False
+        return stats, stats.budget_exhausted
 
     def _process_vin(self, vin, profile, attributes, run_id, stats: PipelineStats) -> None:
         row = self._conn.execute(
@@ -943,6 +1004,7 @@ def _build(conn, settings: Settings, current_year: int, with_source: bool) -> Pi
         buildsheet_fetcher=buildsheet_fetcher,
         secondary_source=secondary,
         partsdeal_fetchers=partsdeal_fetchers,
+        link_checker=LinkChecker(conn, guard),
     )
 
 
@@ -970,6 +1032,62 @@ def _segment_years(year_param: str | None) -> list[int]:
     if hi < lo:
         return []
     return list(range(lo, hi + 1))
+
+
+def _merge_segment(merged: SyncStats, seg: SyncStats, truncated: bool = True) -> None:
+    """Fold one segment's counts into the pass total. `truncated=False` when
+    the caller will re-walk the segment in pieces."""
+    merged.pages_fetched += seg.pages_fetched
+    merged.new_vins += seg.new_vins
+    merged.updated_vins += seg.updated_vins
+    merged.price_changes += seg.price_changes
+    merged.new_or_changed.extend(seg.new_or_changed)
+    merged.seen_vins.extend(seg.seen_vins)
+    merged.truncated |= seg.truncated and truncated
+    merged.budget_exhausted |= seg.budget_exhausted
+
+
+def _coverage(years: list[int], complete: set[int | None]) -> set[int] | None:
+    """Completed segments as detect_delist coverage. An unsegmented walk is
+    all (None) or nothing; a segmented one covers just the years it finished."""
+    if not years:
+        return None if None in complete else set()
+    return {y for y in complete if y is not None}
+
+
+def _uncovered(source: str, years: list[int], complete: set[int | None]) -> list[str]:
+    """Label what a feed failed to walk to the end, for logs and the UI."""
+    if not years:
+        return [] if None in complete else [source]
+    missing = [str(y) for y in years if y not in complete]
+    if len(missing) == len(years):
+        return [source]
+    return [f"{source} {'/'.join(missing)}"] if missing else []
+
+
+def _split_marketcheck_query(params: dict[str, str], prices: list[float]) -> list[dict[str, str]]:
+    """Cut a too-big Marketcheck query into smaller ones covering the same
+    rows, or [] if there is nothing left to cut on.
+
+    Priced queries split at the median of the page-1 prices (page 1 is sorted
+    by days on site, so it's a fair price sample, and one split usually does).
+    The halves share the boundary price: a duplicate row is harmless, a gap
+    would hide cars. The unpriced sweep splits by model year instead.
+    """
+    m = re.fullmatch(r"(\d+)-(\d+)", params.get("price_range", ""))
+    if m:
+        lo, hi = int(m.group(1)), int(m.group(2))
+        mid = int(statistics.median(prices)) if prices else 0
+        if not lo < mid < hi:
+            mid = (lo + hi) // 2
+        if not lo < mid < hi:
+            return []
+        return [{**params, "price_range": f"{lo}-{mid}"}, {**params, "price_range": f"{mid}-{hi}"}]
+    years = _segment_years(params.get("year_range"))
+    if len(years) > 1:
+        rest = {k: v for k, v in params.items() if k != "year_range"}
+        return [{**rest, "year": str(y)} for y in years]
+    return []
 
 
 _C8_FE_CODES = frozenset({"FE1", "FE2", "FE3", "FE4"})
