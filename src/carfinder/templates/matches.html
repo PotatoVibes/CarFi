@@ -4,7 +4,8 @@
 {% block content %}
 {% if flash %}<p class="flash">{{ flash }}</p>{% endif %}
 <h1>{{ name }}</h1>
-<p style="display:flex; gap:10px; align-items:center; flex-wrap:wrap">
+{# A div, not a p: a <form> implicitly closes a <p>, which broke the row. #}
+<div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin:14px 0">
   <span class="badge ranked">{{ counts.ranked }} ranked</span>
   <span class="badge needs_review">{{ counts.needs_review }} needs review</span>
   {% if not auto_sync %}
@@ -25,7 +26,7 @@
   {{ toggle("show_excluded", show_excluded, counts.excluded, "excluded") }}
   {% if counts.off_market or show_sold %}· {{ toggle("show_sold", show_sold, counts.off_market, "sold / dead links") }}{% endif %}
   {% if counts.dismissed or show_dismissed %}· {{ toggle("show_dismissed", show_dismissed, counts.dismissed, "dismissed") }}{% endif %}
-  <span style="margin-left:auto; display:inline-flex; gap:8px">
+  <span style="margin-left:auto; display:inline-flex; flex-wrap:wrap; gap:8px">
     <form method="post" action="/sync?model={{ model_key }}" data-job style="margin:0"
           title="Incremental sync of {{ name }} only — walks newest listings until it hits known ones">
       <button type="submit" class="secondary">⟳ Sync this model</button>
@@ -50,7 +51,7 @@
       <button type="submit" class="secondary">{{ "⏸ Pause auto-sync" if auto_sync else "▶ Resume auto-sync" }}</button>
     </form>
   </span>
-</p>
+</div>
 
 {% if sold_check.overdue %}
 <p class="flash">⚠ {% if sold_check.days is none %}No full pass has finished a sold-car check yet
@@ -161,6 +162,7 @@
 </table>
 
 <style>
+  main { max-width: 1320px; }  /* the table needs more than the default column */
   #matches .btn-link { display: inline-block; padding: 2px 9px; margin-right: 8px;
     border: 1px solid #262b36; border-radius: 6px; background: #171a21; font-size: 12px; }
   #matches .btn-link:hover { border-color: #6ea8ff; text-decoration: none; }
